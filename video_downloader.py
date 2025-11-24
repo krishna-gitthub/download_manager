@@ -28,13 +28,20 @@ class VideoDownloadTask(BaseDownloadTask):
         else:
             outtmpl = os.path.join(self.dest_folder, '%(title)s.%(ext)s')
 
+        #experiment1
         ydl_opts = {
             'outtmpl': outtmpl,
             'progress_hooks': [self._progress_hook],
             'noplaylist': True,
             'logger': self.logger,
             'http_headers': {'User-Agent': self.settings.user_agent},
-            'wait_for_video': True, 
+            'wait_for_video': True,
+            
+            # --- PERFORMANCE BOOSTERS ---
+            'concurrent_fragment_downloads': 4,  # Download 4 parts of the video stream at once
+            'retries': 10,                       # Retry more aggressively on fail
+            'fragment_retries': 10,
+            # ----------------------------
         }
 
         if self.resolution.lower() != "best":
