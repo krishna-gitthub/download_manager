@@ -1,0 +1,25 @@
+"""
+task_signals.py - Defines PyQt signals for thread-safe communication
+from download tasks to the GUI.
+"""
+
+from PyQt5.QtCore import QObject, pyqtSignal
+
+class TaskSignals(QObject):
+    """
+    Defines signals available from a running download task.
+    """
+    # Emits (task, progress_percent, speed_kbs, eta_str)
+    progress = pyqtSignal(object, int, float, str)
+    
+    # Emits (task, status_string)
+    status_changed = pyqtSignal(object, str)
+
+    # Emits (task, file_name, file_size_bytes)
+    file_info = pyqtSignal(object, str, int)
+    
+    # Emits (task)
+    finished = pyqtSignal(object)
+    
+    # Emits (task, error_message)
+    error = pyqtSignal(object, str)

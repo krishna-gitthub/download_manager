@@ -1,0 +1,42 @@
+"""
+settings.py – Manages user preferences (download directory, user-agent, etc.)
+"""
+import os
+import json
+
+class SettingsManager:
+    def __init__(self, settings_file="idm_clone_settings.json"):
+        self.settings_file = settings_file
+        
+        # Default values
+        self.default_download_dir = os.path.join(os.path.expanduser("~"), "Downloads")
+        self.user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
+        self.max_concurrent_downloads = 4
+        
+        self.load()
+
+    def load(self):
+        if not os.path.exists(self.settings_file):
+            self.save() # Create settings file with defaults if it doesn't exist
+            return
+            
+        try:
+            with open(self.settings_file, "r") as f:
+                settings_data = json.load(f)
+                self.default_download_dir = settings_data.get("default_download_dir", self.default_download_dir)
+                self.user_agent = settings_data.get("user_agent", self.user_agent)
+                self.max_concurrent_downloads = settings_data.get("max_concurrent_downloads", self.max_concurrent_downloads)
+        except (IOError, json.JSONDecodeError) as e:
+            print(f"Warning: Could not load settings from {self.settings_file}. Using defaults. Error: {e}")
+
+    def save(self):
+        settings_data = {
+            "default_download_dir": self.default_download_dir,
+            "user_agent": self.user_agent,
+            "max_concurrent_downloads": self.max_concurrent_downloads
+        }
+        try:
+            with open(self.settings_file, "w") as f:
+                json.dump(settings_data, f, indent=4)
+        except IOError as e:
+            print(f"Error: Could not save settings to {self.settings_file}. Error: {e}")

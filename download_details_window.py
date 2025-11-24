@@ -1,0 +1,114 @@
+"""
+download_details_window.py – The separate window that appears
+when a download starts or is resumed.
+"""
+
+from PyQt5.QtWidgets import (
+    QDialog, QVBoxLayout, QTabWidget, QWidget, QLabel, QProgressBar,
+    QPushButton, QHBoxLayout, QSpinBox
+)
+import os
+
+class DownloadDetailsWindow(QDialog):
+    def __init__(self, task, download_manager, logger):
+        super().__init__()
+        self.task = task
+        self.download_manager = download_manager
+        self.logger = logger
+        
+        self.setWindowTitle(f"Details - {os.path.basename(self.task.file_name)}")
+        self.resize(500, 300)
+        self.init_ui()
+        self.update_all_fields()
+
+    def init_ui(self):
+        self.tab_widget = QTabWidget(self)
+        main_layout = QVBoxLayout(self)
+        main_layout.addWidget(self.tab_widget)
+
+        # Create tabs
+        self.status_tab = QWidget()
+        self.tab_widget.addTab(self.status_tab, "Download Status")
+        self.init_status_tab()
+
+        # Bottom Buttons
+        btn_layout = QHBoxLayout()
+        self.pause_resume_btn = QPushButton("Pause")
+        self.stop_btn = QPushButton("Stop")
+        self.close_btn = QPushButton("Close")
+
+        btn_layout.addWidget(self.pause_resume_btn)
+        btn_layout.addWidget(self.stop_btn)
+        btn_layout.addWidget(self.close_btn)
+        main_layout.addLayout(btn_layout)
+
+        # Connect signals
+        self.pause_resume_btn.clicked.connect(self.toggle_pause_resume)
+        self.stop_btn.clicked.connect(self.stop_download)
+        self.close_btn.clicked.connect(self.accept)
+
+    def init_status_tab(self):
+        layout = QVBoxLayout(self.status_tab)
+        self.status_label = QLabel()
+        self.size_label = QLabel()
+        self.downloaded_label = QLabel()
+        self.speed_label = QLabel()
+        self.eta_label = QLabel()
+        self.progress_bar = QProgressBar()
+        
+        layout.addWidget(self.status_label)
+        layout.addWidget(self.size_label)
+        layout.addWidget(self.downloaded_label)
+        layout.addWidget(self.speed_label)
+        layout.addWidget(self.eta_label)
+        layout.addWidget(self.progress_bar)
+
+    def update_all_fields(self):
+        self.update_status(self.task.status)
+        self.update_file_info(self.task.file_name, self.task.file_size)
+
+    def update_status(self, status):
+        """Public method to update the status from the main window."""
+        self.status_label.setText(f"<b>Status:</b> {status}")
+        if status == "Downloading":
+            self.pause_resume_btn.setText("Pause")
+            self.pause_resume_btn.setEnabled(True)
+        elif status == "Paused":
+            self.pause_resume_btn.setText("Resume")
+            self.pause_resume_btn.setEnabled(True)
+        else:
+            self.pause_resume_btn.setEnabled(False)
+            self.stop_btn.setEnabled(False)
+
+    def update_file_info(self, file_name, file_size):
+        """Public method to update file info."""
+        self.setWindowTitle(f"Details - {os.path.basename(file_name)}")
+        self.size_label.setText(f"<b>File Size:</b> {self.human_readable_size(file_size)}")
+
+    def update_progress(self, progress, speed_kbs, eta_str):
+        """Public method to update progress from the main window."""
+        self.progress_bar.setValue(progress)
+        self.speed_label.setText(f"<b>Speed:</b> {speed_kbs:.1f} KB/s")
+        self.eta_label.setText(f"<b>Time Left:</b> {eta_str}")
+        
+        downloaded_bytes = (self.task.file_size * progress) / 100
+        self.downloaded_label.setText(f"<b>Downloaded:</b> {self.human_readable_size(downloaded_bytes)}")
+
+    def toggle_pause_resume(self):
+        if self.task.status == "Downloading":
+            self.download_manager.stop_task(self.task, pause_only=True)
+        elif self.task.status == "Paused":
+            self.download_manager.resume_task(self.task)
+
+    def stop_download(self):
+        self.download_manager.stop_task(self.task)
+
+    @staticmethod
+    def human_readable_size(size_bytes):
+        if size_bytes == 0:
+            return "0 B"
+        size_name = ("B", "KB", "MB", "GB", "TB")
+        i = int(abs(size_bytes).log(1024))
+        p = pow(1024, i)
+        s = round(size_bytes / p, 2)
+        return f"{s} {size_name[i]}"
