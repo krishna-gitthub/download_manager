@@ -1,3 +1,6 @@
+### Recommended `README.md`
+
+````markdown
 # 🚀 High-Performance IDM Clone (Python)
 
 A multi-threaded download manager aimed at providing IDM-like speeds and reliability. It features file segmentation for general downloads and integrated video extraction for social media sites (YouTube, Instagram, etc.).
@@ -16,3 +19,40 @@ A multi-threaded download manager aimed at providing IDM-like speeds and reliabi
 ```bash
 git clone [https://github.com/yourusername/your-repo-name.git](https://github.com/yourusername/your-repo-name.git)
 cd your-repo-name
+````
+
+### 2\. Install Dependencies
+
+```bash
+pip install requests PyQt5 yt-dlp
+```
+
+### 3\. ⚠️ Important: Install FFmpeg (Required for Videos)
+
+This tool requires **FFmpeg** to merge video and audio streams.
+
+1.  Download `ffmpeg-release-essentials.zip` from [gyan.dev](https://www.gyan.dev/ffmpeg/builds/).
+2.  Extract the zip file.
+3.  Copy **`ffmpeg.exe`** and **`ffprobe.exe`** from the `bin` folder.
+4.  Paste them into the root folder of this project (same folder as `main.py`).
+
+## 🚀 Usage
+
+Run the main application:
+
+```bash
+python main.py
+```
+
+1.  Click **"Add URL"** or copy a link to your clipboard.
+2.  Select the destination folder and number of segments.
+3.  Click **"Start Download"**.
+
+## 🏗️ Technical Architecture
+
+  * **GUI:** Built with PyQt5 for a responsive desktop experience.
+  * **Concurrency:** Uses Python `threading` to handle UI updates and download streams simultaneously.
+  * **Backend:** \* `requests` for HTTP/Segmented downloads.
+      * `yt-dlp` for media extraction.
+
+<!-- end list -->
