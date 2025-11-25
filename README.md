@@ -17,7 +17,7 @@ A multi-threaded download manager aimed at providing IDM-like speeds and reliabi
 
 ### 1. Clone the Repository
 ```bash
-git clone [https://github.com/yourusername/your-repo-name.git](https://github.com/yourusername/your-repo-name.git)
+git clone https://github.com/krishna-gitthub/download_manager.git
 cd your-repo-name
 ````
 
