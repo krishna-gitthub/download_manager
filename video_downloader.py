@@ -23,12 +23,14 @@ class VideoDownloadTask(BaseDownloadTask):
         """The main download logic that runs in a background thread."""
         self.update_status("Initializing")
         
+        # We generally want the output to be mp4, but we let yt-dlp handle the extension logic
+        # based on the merge_output_format option below.
         if self.file_name:
+            # We don't hardcode the extension here, allowing the merger to decide
             outtmpl = os.path.join(self.dest_folder, f"{self.file_name}.%(ext)s")
         else:
             outtmpl = os.path.join(self.dest_folder, '%(title)s.%(ext)s')
 
-        #experiment1
         ydl_opts = {
             'outtmpl': outtmpl,
             'progress_hooks': [self._progress_hook],
@@ -36,17 +38,26 @@ class VideoDownloadTask(BaseDownloadTask):
             'logger': self.logger,
             'http_headers': {'User-Agent': self.settings.user_agent},
             'wait_for_video': True,
-            
-            # --- PERFORMANCE BOOSTERS ---
-            'concurrent_fragment_downloads': 4,  # Download 4 parts of the video stream at once
-            'retries': 10,                       # Retry more aggressively on fail
+            'concurrent_fragment_downloads': 4,
+            'retries': 10,
             'fragment_retries': 10,
-            # ----------------------------
+            
+            # --- NEW FIX: POST-PROCESS CONVERSION ---
+            # This ensures the final file is ALWAYS an mp4, regardless of source format
+            'merge_output_format': 'mp4', 
+            # ----------------------------------------
         }
 
+        # --- NEW FIX: RELAXED FORMAT SELECTION ---
         if self.resolution.lower() != "best":
             height = self.resolution.lower().replace("p", "")
-            ydl_opts['format'] = f'bestvideo[ext=mp4][height<={height}]+bestaudio[ext=m4a]/best[ext=mp4][height<={height}]'
+            # We removed [ext=mp4]. We now ask for "Best video under X height + Best Audio"
+            # yt-dlp will pick VP9 (WebM) if that's the only 1080p source, and FFmpeg will fix it later.
+            ydl_opts['format'] = f'bestvideo[height<={height}]+bestaudio/best[height<={height}]'
+        else:
+            # Even for "Best", we prefer separate streams for max quality
+            ydl_opts['format'] = 'bestvideo+bestaudio/best'
+        # -----------------------------------------
             
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
