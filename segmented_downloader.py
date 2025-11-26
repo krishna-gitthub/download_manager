@@ -112,17 +112,34 @@ class SegmentedDownloadTask(BaseDownloadTask):
         self.update_status("Merging")
         final_path = os.path.join(self.dest_folder, self.file_name)
         self.final_filepath = final_path
+        
+        # Buffer size for merging (10MB is a good balance for disk I/O)
+        MERGE_BUFFER = 10 * 1024 * 1024 
+
         try:
             with open(final_path, "wb") as out_file:
                 sorted_segments = sorted(self._segments, key=lambda s: s.start)
+                
                 for seg in sorted_segments:
                     if os.path.exists(seg.temp_path):
                         with open(seg.temp_path, "rb") as in_file:
-                            out_file.write(in_file.read())
-                        os.remove(seg.temp_path)
+                            # Stream the copy process
+                            while True:
+                                chunk = in_file.read(MERGE_BUFFER)
+                                if not chunk:
+                                    break
+                                out_file.write(chunk)
+                        
+                        # Only delete the part file after it has been safely merged
+                        try:
+                            os.remove(seg.temp_path)
+                        except OSError:
+                            pass # If file is locked, ignore (OS cleanup will handle it eventually)
+
             self.logger.log(f"Successfully merged segments for {self.file_name}")
+            
         except IOError as e:
             error_msg = f"Error merging segments: {e}"
-            self.logger.log(error_msg)
+            self.logger.error(error_msg)
             self.update_status("Error")
             self.signals.error.emit(self, error_msg)
