@@ -15,8 +15,8 @@ class TaskSignals(QObject):
     # Emits (task, status_string)
     status_changed = pyqtSignal(object, str)
 
-    # Emits (task, file_name, file_size_bytes)
-    file_info = pyqtSignal(object, str, int)
+    # Emits (task, file_name, file_size_bytes_or_None, estimated)
+    file_info = pyqtSignal(object, str, object, bool)
     
     # Emits (task)
     finished = pyqtSignal(object)

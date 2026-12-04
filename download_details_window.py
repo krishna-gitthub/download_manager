@@ -8,6 +8,7 @@ from PyQt5.QtWidgets import (
     QPushButton, QHBoxLayout, QSpinBox
 )
 import os
+from size_display import format_bytes
 
 class DownloadDetailsWindow(QDialog):
     def __init__(self, task, download_manager, logger):
@@ -65,7 +66,8 @@ class DownloadDetailsWindow(QDialog):
 
     def update_all_fields(self):
         self.update_status(self.task.status)
-        self.update_file_info(self.task.file_name, self.task.file_size)
+        size = self.task.file_size if self.task.status == "Completed" else self.task.file_size or None
+        self.update_file_info(self.task.file_name, size, self.task.size_is_estimate)
 
     def update_status(self, status):
         """Public method to update the status from the main window."""
@@ -80,19 +82,23 @@ class DownloadDetailsWindow(QDialog):
             self.pause_resume_btn.setEnabled(False)
             self.stop_btn.setEnabled(False)
 
-    def update_file_info(self, file_name, file_size):
+    def update_file_info(self, file_name, file_size, estimated=False):
         """Public method to update file info."""
         self.setWindowTitle(f"Details - {os.path.basename(file_name)}")
-        self.size_label.setText(f"<b>File Size:</b> {self.human_readable_size(file_size)}")
+        self.size_label.setText(f"<b>File Size:</b> {format_bytes(file_size, estimated)}")
 
     def update_progress(self, progress, speed_kbs, eta_str):
         """Public method to update progress from the main window."""
-        self.progress_bar.setValue(progress)
+        self.progress_bar.setRange(0, 0 if progress < 0 else 100)
+        if progress >= 0:
+            self.progress_bar.setValue(progress)
         self.speed_label.setText(f"<b>Speed:</b> {speed_kbs:.1f} KB/s")
         self.eta_label.setText(f"<b>Time Left:</b> {eta_str}")
         
-        downloaded_bytes = (self.task.file_size * progress) / 100
-        self.downloaded_label.setText(f"<b>Downloaded:</b> {self.human_readable_size(downloaded_bytes)}")
+        downloaded_bytes = getattr(self.task, "downloaded_bytes", None)
+        if downloaded_bytes is None and self.task.file_size and progress >= 0:
+            downloaded_bytes = self.task.file_size * progress / 100
+        self.downloaded_label.setText(f"<b>Downloaded:</b> {format_bytes(downloaded_bytes)}")
 
     def toggle_pause_resume(self):
         if self.task.status == "Downloading":
@@ -102,13 +108,3 @@ class DownloadDetailsWindow(QDialog):
 
     def stop_download(self):
         self.download_manager.stop_task(self.task)
-
-    @staticmethod
-    def human_readable_size(size_bytes):
-        if size_bytes == 0:
-            return "0 B"
-        size_name = ("B", "KB", "MB", "GB", "TB")
-        i = int(abs(size_bytes).log(1024))
-        p = pow(1024, i)
-        s = round(size_bytes / p, 2)
-        return f"{s} {size_name[i]}"

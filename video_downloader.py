@@ -7,12 +7,30 @@ import os
 import time
 import threading
 import yt_dlp
+from yt_dlp.postprocessor.common import PostProcessor
 from base_task import BaseDownloadTask
+
+class SelectedStreamsPP(PostProcessor):
+    """Capture the formats selected for this output before the individual transfers."""
+
+    def __init__(self, downloader, task):
+        super().__init__(downloader)
+        self.task = task
+
+    def run(self, info):
+        self.task.set_selected_streams(info)
+        return [], info
+
 
 class VideoDownloadTask(BaseDownloadTask):
     def __init__(self, url, dest_folder, file_name, schedule_time, settings, logger, resolution="Best"):
         super().__init__(url, dest_folder, file_name, schedule_time, logger, settings)
         self.resolution = resolution
+        self._requested_name = file_name
+        self.file_size = None
+        self.downloaded_bytes = 0
+        self._stream_sizes = {}
+        self._received = {}
 
     def start(self):
         """Launches the download process in a separate thread."""
@@ -25,19 +43,19 @@ class VideoDownloadTask(BaseDownloadTask):
         
         # We generally want the output to be mp4, but we let yt-dlp handle the extension logic
         # based on the merge_output_format option below.
-        if self.file_name:
+        if self._requested_name:
             # We don't hardcode the extension here, allowing the merger to decide
-            outtmpl = os.path.join(self.dest_folder, f"{self.file_name}.%(ext)s")
+            outtmpl = os.path.join(self.dest_folder, f"{self._requested_name}.%(ext)s")
         else:
             outtmpl = os.path.join(self.dest_folder, '%(title)s.%(ext)s')
 
         ydl_opts = {
             'outtmpl': outtmpl,
             'progress_hooks': [self._progress_hook],
+            'post_hooks': [self._final_file],
             'noplaylist': True,
             'logger': self.logger,
             'http_headers': {'User-Agent': self.settings.user_agent},
-            'wait_for_video': True,
             'concurrent_fragment_downloads': 4,
             'retries': 10,
             'fragment_retries': 10,
@@ -61,6 +79,7 @@ class VideoDownloadTask(BaseDownloadTask):
             
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.add_post_processor(SelectedStreamsPP(ydl, self), when="before_dl")
                 ydl.download([self.url])
 
                 if not self._stop_event.is_set() and self.status != "Error":
@@ -78,37 +97,61 @@ class VideoDownloadTask(BaseDownloadTask):
                 self.update_status("Error")
                 self.signals.error.emit(self, str(e))
 
-    def _progress_hook(self, d):
+    def set_selected_streams(self, info):
+        formats = info.get('requested_formats') or [info]
+        self._stream_sizes = {
+            fmt.get('format_id'): fmt.get('filesize') or fmt.get('filesize_approx')
+            for fmt in formats
+        }
+        self._received = {}
+        self.downloaded_bytes = 0
+        self.final_filepath = ""
+        self.file_name = self._requested_name or info.get('title') or info.get('id') or ""
+        self._publish_total(force=True)
+
+    def _publish_total(self, force=False):
+        sizes = self._stream_sizes.values()
+        total = sum(sizes) if sizes and all(size and size > 0 for size in sizes) else None
+        if force or total != self.file_size:
+            self.file_size = total
+            self.size_is_estimate = total is not None
+            self.signals.file_info.emit(self, self.file_name, total, self.size_is_estimate)
+
+    def _final_file(self, path):
+        self.file_size = os.path.getsize(path)
+        self.final_filepath = path
+        self.file_name = os.path.basename(path)
+        self.size_is_estimate = False
+        self.downloaded_bytes = self.file_size
+        self.signals.file_info.emit(self, self.file_name, self.file_size, False)
+        self.signals.progress.emit(self, 100, 0, "00:00:00")
+
+    def _progress_hook(self, event):
+        while not self._pause_event.wait(0.5):
+            if self._stop_event.is_set():
+                break
         if self._stop_event.is_set():
             raise yt_dlp.utils.DownloadCancelled("Download stopped by user.")
-        
-        while not self._pause_event.is_set():
-            time.sleep(0.5)
-        
-        # --- THIS LOGIC IS NOW CORRECTED ---
-        # This block is crucial for capturing the final filename after merging.
-        if d['status'] == 'finished':
-            self.final_filepath = d.get('filename')
-            self.signals.progress.emit(self, 100, 0, "00:00:00")
-            if self.final_filepath:
-                self.signals.file_info.emit(self, os.path.basename(self.final_filepath), self.file_size)
-        
-        # Using 'elif' is more efficient as the status can't be both 'finished' and 'downloading'.
-        elif d['status'] == 'downloading':
-            self.update_status("Downloading")
-            total_bytes = d.get('total_bytes') or d.get('total_bytes_estimate')
-            
-            if not self.file_name: self.file_name = d.get('info_dict', {}).get('title', '')
-            if not self.file_size and total_bytes:
-                self.file_size = total_bytes
-                clean_filename = d.get('info_dict', {}).get('filename')
-                if clean_filename:
-                    self.signals.file_info.emit(self, os.path.basename(clean_filename), self.file_size)
+        if event['status'] not in ('downloading', 'finished'):
+            return
 
-            if total_bytes and total_bytes > 0:
-                downloaded_bytes = d.get('downloaded_bytes', 0)
-                progress = int(downloaded_bytes / total_bytes * 100)
-                speed_kbs = (d.get('speed') or 0) / 1024
-                eta = d.get('eta', 0)
-                eta_str = time.strftime("%H:%M:%S", time.gmtime(eta)) if eta else "N/A"
-                self.signals.progress.emit(self, progress, speed_kbs, eta_str)
+        self.update_status("Downloading")
+        stream = event.get('info_dict', {}).get('format_id')
+        total = event.get('total_bytes')
+        received = event.get('downloaded_bytes')
+        if event['status'] == 'finished':
+            total = total or received
+            received = received or total
+        if stream in self._stream_sizes and total:
+            self._stream_sizes[stream] = total
+            self._publish_total()
+        if received is not None:
+            self._received[stream] = received
+        self.downloaded_bytes = sum(self._received.values())
+        progress = -1
+        if self.file_size:
+            progress = min(99, int(100 * self.downloaded_bytes / self.file_size))
+        speed = (event.get('speed') or 0) / 1024
+        eta = event.get('eta')
+        eta_str = time.strftime("%H:%M:%S", time.gmtime(eta)) if eta is not None else "N/A"
+        self.signals.progress.emit(self, progress, speed, eta_str)

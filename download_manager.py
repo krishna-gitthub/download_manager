@@ -5,13 +5,14 @@ download_manager.py – Manages the list of downloads, scheduling, and task crea
 import os
 import threading
 import datetime
+from urllib.parse import urlsplit
+
+import yt_dlp
 from logger import Logger
 from settings import SettingsManager
 from segmented_downloader import SegmentedDownloadTask
 from video_downloader import VideoDownloadTask
 
-#experiment2 code extension to download videos from platforms besides youtube
-import yt_dlp
 
 class DownloadManager:
     def __init__(self, logger: Logger, settings: SettingsManager):
@@ -20,58 +21,46 @@ class DownloadManager:
         self.tasks = []
         self._lock = threading.Lock()
 
-    #experiment2
-    def add_download(self, url, dest_folder, file_name, segments, schedule_time, resolution="Best"):
-            if not dest_folder:
-                dest_folder = self.settings.default_download_dir
-            os.makedirs(dest_folder, exist_ok=True)
+    @staticmethod
+    def _is_video_url(url):
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+        youtube_domains = ("youtube.com", "youtu.be", "youtube-nocookie.com")
+        if any(host == domain or host.endswith("." + domain) for domain in youtube_domains):
+            return True
 
-            # --- [START CHANGE] Replaced the hardcoded list with smart detection ---
-            is_video_site = False
-            try:
-                # We ask yt-dlp: "Do you know how to handle this URL?"
-                # process=False means "don't actually download or process anything yet"
-                with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
-                    ydl.extract_info(url, download=False, process=False)
-                    is_video_site = True
-            except:
-                # If yt-dlp raises an error, it's likely a standard file (PDF, EXE, ZIP)
-                is_video_site = False
+        # Keep the existing discovery path for other sites and direct files.
+        try:
+            with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
+                ydl.extract_info(url, download=False, process=False)
+            return True
+        except Exception:
+            return False
 
-            if is_video_site:
-                task_class = VideoDownloadTask
-                self.logger.log(f"Video URL detected by yt-dlp. Using Video Downloader for: {url}")
-            else:
-                task_class = SegmentedDownloadTask
-                # If the user pasted a video link but yt-dlp failed, this might download the HTML page.
-                # But usually, this correctly falls back for standard files.
-                self.logger.log(f"Standard URL detected. Using Segmented Downloader for: {url}")
-            # --- [END CHANGE] ------------------------------------------------------
+    def add_download(self, url, dest_folder, file_name, segments, schedule_time,
+                     resolution="Best", on_created=None):
+        dest_folder = dest_folder or self.settings.default_download_dir
+        os.makedirs(dest_folder, exist_ok=True)
+        task_args = {
+            "url": url, "dest_folder": dest_folder, "file_name": file_name,
+            "schedule_time": schedule_time, "logger": self.logger, "settings": self.settings,
+        }
+        if self._is_video_url(url):
+            self.logger.log(f"Using Video Downloader for: {url}")
+            task = VideoDownloadTask(**task_args, resolution=resolution)
+        else:
+            self.logger.log(f"Using Segmented Downloader for: {url}")
+            task = SegmentedDownloadTask(**task_args, num_segments=segments)
 
-            # The rest of the logic remains exactly the same as your image
-            task_args = {
-                "url": url, "dest_folder": dest_folder, "file_name": file_name,
-                "schedule_time": schedule_time, "logger": self.logger, "settings": self.settings
-            }
-            
-            # Configure specific arguments based on the task type
-            if task_class is SegmentedDownloadTask:
-                task_args["num_segments"] = segments
-            else:
-                task_args["resolution"] = resolution
-
-            task = task_class(**task_args)
-
-            with self._lock:
-                self.tasks.append(task)
-
-            if not schedule_time or schedule_time <= datetime.datetime.now():
-                threading.Thread(target=task.start, daemon=True).start()
-            else:
-                task.update_status("Scheduled")
-                self.logger.log(f"Download scheduled for {task.file_name} at {schedule_time}")
-                
-            return task
+        with self._lock:
+            self.tasks.append(task)
+        if on_created is not None:
+            on_created(task)
+        if not schedule_time or schedule_time <= datetime.datetime.now():
+            threading.Thread(target=task.start, daemon=True).start()
+        else:
+            task.update_status("Scheduled")
+            self.logger.log(f"Download scheduled for {task.file_name} at {schedule_time}")
+        return task
 
     def get_all_tasks(self):
         with self._lock:

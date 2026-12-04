@@ -62,7 +62,7 @@ class SegmentedDownloadTask(BaseDownloadTask):
                     if fn:
                         self.file_name = fn[0]
                 
-                self.signals.file_info.emit(self, self.file_name, self.file_size)
+                self.signals.file_info.emit(self, self.file_name, self.file_size or None, False)
                 self.logger.log(f"File size: {self.file_size} bytes. Name: {self.file_name}")
 
         except requests.RequestException as e:

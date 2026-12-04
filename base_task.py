@@ -19,6 +19,7 @@ class BaseDownloadTask(ABC):
         self.date_added = datetime.datetime.now()
         self.status = "Queued"
         self.file_size = 0
+        self.size_is_estimate = False
         self.final_filepath = ""
         
         self._stop_event = threading.Event()

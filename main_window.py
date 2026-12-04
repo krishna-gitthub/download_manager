@@ -3,14 +3,11 @@
 main_window.py – Main window for IDM Clone Professional Edition.
 """
 
-# ==============================================================================
-# IMPORTS - Make sure 'math' is imported
-# ==============================================================================
 import sys
 import datetime
 import re
 import os
-import math # <-- Import math for the size calculation
+from size_display import format_bytes
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QTableWidget, QTableWidgetItem, QProgressBar,
     QVBoxLayout, QWidget, QAction, QToolBar, QMenu, QDialog, QLabel, QLineEdit,
@@ -23,8 +20,6 @@ from download_manager import DownloadManager
 from settings import SettingsManager
 from logger import Logger
 from download_details_window import DownloadDetailsWindow
-# This import is needed to check the task type later
-from video_downloader import VideoDownloadTask
 
 # ==============================================================================
 # ADD URL DIALOG CLASS
@@ -174,11 +169,9 @@ class IDMMainWindow(QMainWindow):
         row = self.table.rowCount()
         self.table.insertRow(row)
         self.task_row_map[task] = row
-        name_item = QTableWidgetItem(task.file_name)
+        name_item = QTableWidgetItem()
         name_item.setData(Qt.UserRole, task)
         self.table.setItem(row, 0, name_item)
-        size_str = f"{task.file_size / 1024:.2f} KB" if task.file_size else "N/A"
-        self.table.setItem(row, 1, QTableWidgetItem(size_str))
         self.table.setItem(row, 2, QTableWidgetItem(task.status))
         progress_bar = QProgressBar()
         progress_bar.setValue(0)
@@ -192,11 +185,19 @@ class IDMMainWindow(QMainWindow):
         task.signals.finished.connect(self.on_task_finished)
         task.signals.error.connect(self.on_task_error)
         task.signals.file_info.connect(self.on_task_file_info)
+        # A fast worker may already have published its metadata.
+        size = task.file_size if task.status == "Completed" else task.file_size or None
+        self.on_task_file_info(task, task.file_name, size, task.size_is_estimate)
+        if task.status == "Completed":
+            self.on_task_finished(task)
 
     def on_task_progress(self, task, progress, speed_kbs, eta_str):
         if task in self.task_row_map:
             row = self.task_row_map[task]
-            self.table.cellWidget(row, 3).setValue(progress)
+            bar = self.table.cellWidget(row, 3)
+            bar.setRange(0, 0 if progress < 0 else 100)
+            if progress >= 0:
+                bar.setValue(progress)
             self.table.setItem(row, 4, QTableWidgetItem(self.human_readable_speed(speed_kbs)))
             self.table.setItem(row, 5, QTableWidgetItem(eta_str))
             if task in self.details_windows:
@@ -209,34 +210,33 @@ class IDMMainWindow(QMainWindow):
             if task in self.details_windows:
                 self.details_windows[task].update_status(status)
 
-    def on_task_file_info(self, task, file_name, file_size):
+    def on_task_file_info(self, task, file_name, file_size, estimated=False):
         if task in self.task_row_map:
             row = self.task_row_map[task]
-            self.table.item(row, 0).setText(file_name)
-            self.table.setItem(row, 1, QTableWidgetItem(self.human_readable_size(file_size)))
+            self.table.item(row, 0).setText(file_name or task.url)
+            self.table.setItem(row, 1, QTableWidgetItem(format_bytes(file_size, estimated)))
             if task in self.details_windows:
-                self.details_windows[task].update_file_info(file_name, file_size)
+                self.details_windows[task].update_file_info(file_name, file_size, estimated)
 
     def on_task_finished(self, task):
         if task in self.task_row_map:
             row = self.task_row_map[task]
             self.table.setItem(row, 2, QTableWidgetItem("Completed"))
-            self.table.cellWidget(row, 3).setValue(100)
-            final_path = ""
-            if isinstance(task, VideoDownloadTask):
-                if task.final_filepath:
-                     final_path = task.final_filepath
-            else:
-                final_path = task.final_filepath
-            if final_path and os.path.exists(final_path):
-                final_size = os.path.getsize(final_path)
-                self.table.setItem(row, 1, QTableWidgetItem(self.human_readable_size(final_size)))
-                self.table.item(row, 0).setText(os.path.basename(final_path))
+            bar = self.table.cellWidget(row, 3)
+            bar.setRange(0, 100)
+            bar.setValue(100)
+            final_path = task.final_filepath
+            if final_path and os.path.isfile(final_path):
+                task.file_size = os.path.getsize(final_path)
+                self.on_task_file_info(task, os.path.basename(final_path), task.file_size)
             if task in self.details_windows:
                 self.details_windows[task].update_status("Completed")
 
     def on_task_error(self, task, error_message):
-        QMessageBox.critical(self, "Download Error", f"Error with {task.file_name}:\n{error_message}")
+        message = re.sub(r"\x1b\[[0-9;]*m", "", error_message)
+        if "HTTP Error 429" in message:
+            message = "The site is rate-limiting downloads. Pause requests and retry later.\n\n" + message
+        QMessageBox.critical(self, "Download Error", f"{task.file_name or task.url}\n\n{message}")
         if task in self.task_row_map:
             row = self.task_row_map[task]
             self.table.setItem(row, 2, QTableWidgetItem("Error"))
@@ -256,11 +256,11 @@ class IDMMainWindow(QMainWindow):
         dialog = AddUrlDialog(self.settings.default_download_dir, prefill_url)
         if dialog.exec_() == QDialog.Accepted:
             info = dialog.get_info()
-            task = self.download_manager.add_download(
+            self.download_manager.add_download(
                 info['url'], info['dest_folder'], info['file_name'],
-                info['segments'], info['schedule_time'], resolution=info['resolution']
+                info['segments'], info['schedule_time'], resolution=info['resolution'],
+                on_created=self.add_task_to_table,
             )
-            self.add_task_to_table(task)
 
     def open_details_window(self, task):
         if task in self.details_windows and self.details_windows[task].isVisible():
@@ -331,15 +331,6 @@ class IDMMainWindow(QMainWindow):
 
     # --- HELPER METHODS ---
     # These methods are now correctly indented inside the class
-    def human_readable_size(self, size_bytes):
-        """Converts bytes to a readable format (KB, MB, GB)."""
-        if size_bytes < 1: return "0 B"
-        size_name = ("B", "KB", "MB", "GB", "TB")
-        i = int(math.floor(math.log(size_bytes, 1024)))
-        p = math.pow(1024, i)
-        s = round(size_bytes / p, 2)
-        return f"{s} {size_name[i]}"
-
     def human_readable_speed(self, speed_kbs):
         """Converts KB/s to a readable format (KB/s or MB/s)."""
         if speed_kbs < 1024:
