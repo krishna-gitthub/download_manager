@@ -1,66 +1,118 @@
 """
 segmented_downloader.py - Handles segmented HTTP/FTP downloads.
 """
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
+from file_metadata import inspect_response, suggested_name
+import shutil
+import tempfile
 import threading
 import time
 import requests
 from base_task import BaseDownloadTask
-from segment import Segment
+from urllib.parse import urlsplit
+from segment import RangeIgnored, Segment, check_file_response
+
+
+def is_library_page(url):
+    parsed = urlsplit(url)
+    return (parsed.hostname or "").lower().rstrip(".") in ("chatgpt.com", "www.chatgpt.com") and parsed.path.rstrip("/") == "/library"
+
 
 class SegmentedDownloadTask(BaseDownloadTask):
     def __init__(self, url, dest_folder, file_name, num_segments, schedule_time, logger, settings):
         super().__init__(url, dest_folder, file_name, schedule_time, logger, settings)
         self.num_segments = num_segments
+        self._requested_name = file_name
         if not self.file_name:
-            self.file_name = os.path.basename(self.url.split('?')[0])
+            self.file_name = os.path.basename(urlsplit(self.url).path)
         self._segments = []
+        self._run_lock = threading.Lock()
+        self._attempt_stop = threading.Event()
+
+    def stop(self):
+        super().stop()
+        self._attempt_stop.set()
 
     def start(self):
+        with self._run_lock:
+            self._attempt_stop = threading.Event()
+            if self._stop_event.is_set() or self.status == "Completed":
+                return
+            self._run()
+
+    def _run(self):
+        monitor_done = threading.Event()
         self.update_status("Initializing")
         try:
             self._fetch_file_info()
-            if self._stop_event.is_set(): return
+            if self._attempt_stop.is_set(): return
             
             self._create_segments()
             self.update_status("Downloading")
             
-            monitor_thread = threading.Thread(target=self._monitor_progress, daemon=True)
+            monitor_thread = threading.Thread(target=self._monitor_progress, args=(monitor_done,), daemon=True)
             monitor_thread.start()
 
-            segment_threads = []
-            for seg in self._segments:
-                t = threading.Thread(target=seg.download, args=(self._stop_event, self._pause_event), daemon=True)
-                segment_threads.append(t)
-                t.start()
-            
-            for t in segment_threads:
-                t.join() # Wait for all segments to finish or be stopped
+            old_segments = []
+            try:
+                self._download_parts()
+            except RangeIgnored:
+                if self._attempt_stop.is_set():
+                    return
+                self.logger.log("Server ignored the range request. Restarting as one full download.")
+                old_segments = self._segments
+                self._segments = [self._segment(0, None)]
+                self._download_parts()
 
-            if not self._stop_event.is_set() and all(s.is_finished for s in self._segments):
-                self._merge_segments()
-                self.update_status("Completed")
-                self.signals.finished.emit(self)
-        except Exception as e:
-            error_msg = f"Failed to start download: {e}"
-            self.logger.log(error_msg)
-            self.update_status("Error")
-            self.signals.error.emit(self, error_msg)
+            if self._attempt_stop.is_set():
+                return
+            self._merge_segments()
+            if self._attempt_stop.is_set():
+                return
+            for seg in self._segments + old_segments:
+                try:
+                    os.remove(seg.temp_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    self.logger.log(f"Could not remove temporary part: {exc}")
+            self.update_status("Completed")
+            self.signals.finished.emit(self)
+        except Exception as exc:
+            if not self._attempt_stop.is_set():
+                message = f"Download failed: {exc}"
+                self.logger.error(message)
+                self.update_status("Error")
+                self.signals.error.emit(self, message)
+
+        finally:
+            monitor_done.set()
+
+    def _download_parts(self):
+        abort = threading.Event()
+        with ThreadPoolExecutor(max_workers=len(self._segments)) as pool:
+            futures = [pool.submit(seg.download, self._attempt_stop, self._pause_event, abort)
+                       for seg in self._segments]
+            try:
+                for future in as_completed(futures):
+                    future.result()
+            finally:
+                abort.set()
 
     def _fetch_file_info(self):
+        if is_library_page(self.url):
+            raise ValueError("Open this ChatGPT Library link in your signed-in browser and use Download to save the file.")
         self.logger.log(f"Fetching file info for {self.url}")
         try:
-            headers = {"User-Agent": self.settings.user_agent}
-            with requests.head(self.url, headers=headers, allow_redirects=True, timeout=15) as r:
+            headers = {"User-Agent": self.settings.user_agent, "Accept-Encoding": "identity"}
+            with inspect_response(self.url, headers, need_name=not self._requested_name) as r:
                 r.raise_for_status()
-                self.file_size = int(r.headers.get('content-length', 0))
-                
-                # Update filename if not provided and can be inferred
-                if not self.file_name and 'content-disposition' in r.headers:
-                    cd = r.headers['content-disposition']
-                    fn = re.findall('filename="?(.+)"?', cd)
-                    if fn:
-                        self.file_name = fn[0]
+                self.file_name = self._requested_name or suggested_name(r, self.url)
+                check_file_response(r, self.file_name if self._requested_name else os.path.basename(urlsplit(self.url).path))
+                length = r.headers.get("Content-Length")
+                self._expected_size = int(length) if length is not None else None
+                self.file_size = self._expected_size or 0
                 
                 self.signals.file_info.emit(self, self.file_name, self.file_size or None, False)
                 self.logger.log(f"File size: {self.file_size} bytes. Name: {self.file_name}")
@@ -69,25 +121,28 @@ class SegmentedDownloadTask(BaseDownloadTask):
             self.logger.log(f"Could not get file size for {self.url}: {e}")
             raise IOError(f"Network error: {e}")
 
-    def _create_segments(self):
-        self._segments.clear()
-        if self.file_size > 0 and self.num_segments > 1:
-            part_size = self.file_size // self.num_segments
-            for i in range(self.num_segments):
-                start = i * part_size
-                end = start + part_size - 1
-                if i == self.num_segments - 1:
-                    end = self.file_size - 1
-                self._segments.append(Segment(self.url, self.dest_folder, self.file_name, start, end, self.logger, self.settings))
-        else: # Download as a single part if size is unknown or 1 segment requested
-            self._segments.append(Segment(self.url, self.dest_folder, self.file_name, 0, self.file_size -1 if self.file_size > 0 else None, self.logger, self.settings))
+    def _segment(self, start, end):
+        return Segment(self.url, self.dest_folder, self.file_name, start, end,
+                       self.logger, self.settings, file_size=self._expected_size)
 
-    def _monitor_progress(self):
+    def _create_segments(self):
+        count = min(self.num_segments, self.file_size)
+        if count < 1:
+            self._segments = [self._segment(0, None)]
+            return
+        part_size = self.file_size // count
+        self._segments = []
+        for index in range(count):
+            start = index * part_size
+            end = self.file_size - 1 if index == count - 1 else start + part_size - 1
+            self._segments.append(self._segment(start, end))
+
+    def _monitor_progress(self, done):
         last_total = 0
         last_time = time.time()
         
-        while self.status == "Downloading" and not self._stop_event.is_set():
-            if self._pause_event.is_set():
+        while not done.is_set() and not self._attempt_stop.is_set():
+            if self.status == "Downloading" and self._pause_event.is_set():
                 current_total = sum(s.downloaded for s in self._segments)
                 
                 now = time.time()
@@ -99,47 +154,39 @@ class SegmentedDownloadTask(BaseDownloadTask):
                     progress = int(current_total / self.file_size * 100) if self.file_size > 0 else 0
                     
                     remaining_bytes = self.file_size - current_total
-                    eta_str = time.strftime("%H:%M:%S", time.gmtime(remaining_bytes / speed)) if speed > 0 else "N/A"
+                    eta_str = time.strftime("%H:%M:%S", time.gmtime(remaining_bytes / speed)) if speed > 0 and self.file_size and remaining_bytes >= 0 else "N/A"
 
                     self.signals.progress.emit(self, progress, speed_kbs, eta_str)
                     
                     last_total = current_total
                     last_time = now
             
-            time.sleep(1)
+            done.wait(1)
 
     def _merge_segments(self):
         self.update_status("Merging")
         final_path = os.path.join(self.dest_folder, self.file_name)
-        self.final_filepath = final_path
-        
-        # Buffer size for merging (10MB is a good balance for disk I/O)
-        MERGE_BUFFER = 10 * 1024 * 1024 
-
+        staging_path = None
         try:
-            with open(final_path, "wb") as out_file:
-                sorted_segments = sorted(self._segments, key=lambda s: s.start)
-                
-                for seg in sorted_segments:
-                    if os.path.exists(seg.temp_path):
-                        with open(seg.temp_path, "rb") as in_file:
-                            # Stream the copy process
-                            while True:
-                                chunk = in_file.read(MERGE_BUFFER)
-                                if not chunk:
-                                    break
-                                out_file.write(chunk)
-                        
-                        # Only delete the part file after it has been safely merged
-                        try:
-                            os.remove(seg.temp_path)
-                        except OSError:
-                            pass # If file is locked, ignore (OS cleanup will handle it eventually)
-
-            self.logger.log(f"Successfully merged segments for {self.file_name}")
-            
-        except IOError as e:
-            error_msg = f"Error merging segments: {e}"
-            self.logger.error(error_msg)
-            self.update_status("Error")
-            self.signals.error.emit(self, error_msg)
+            with tempfile.NamedTemporaryFile(dir=self.dest_folder, delete=False) as merged:
+                staging_path = merged.name
+                for seg in self._segments:
+                    if self._attempt_stop.is_set():
+                        return
+                    if not seg.is_finished:
+                        raise IOError("Segment did not finish")
+                    before = merged.tell()
+                    with open(seg.temp_path, "rb") as part:
+                        shutil.copyfileobj(part, merged, length=1024 * 1024)
+                    if merged.tell() - before != seg.downloaded:
+                        raise IOError("Segment size changed before merge")
+            if self._expected_size is not None and os.path.getsize(staging_path) != self._expected_size:
+                raise IOError("Merged file size differs from expected size")
+            if self._attempt_stop.is_set():
+                return
+            os.replace(staging_path, final_path)
+            staging_path = None
+            self.final_filepath = final_path
+        finally:
+            if staging_path is not None:
+                os.remove(staging_path)

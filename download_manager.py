@@ -7,10 +7,12 @@ import threading
 import datetime
 from urllib.parse import urlsplit
 
+import requests
 import yt_dlp
+from file_metadata import disposition_name, inspect_response
 from logger import Logger
 from settings import SettingsManager
-from segmented_downloader import SegmentedDownloadTask
+from segmented_downloader import SegmentedDownloadTask, is_library_page
 from video_downloader import VideoDownloadTask
 
 
@@ -21,17 +23,39 @@ class DownloadManager:
         self.tasks = []
         self._lock = threading.Lock()
 
-    @staticmethod
-    def _is_video_url(url):
-        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    def _is_video_url(self, url):
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").lower().rstrip(".")
         youtube_domains = ("youtube.com", "youtu.be", "youtube-nocookie.com")
         if any(host == domain or host.endswith("." + domain) for domain in youtube_domains):
             return True
 
-        # Keep the existing discovery path for other sites and direct files.
+        if is_library_page(url):
+            return False
+
+        headers = {"User-Agent": self.settings.user_agent, "Accept-Encoding": "identity"}
+        try:
+            with inspect_response(url, headers, for_routing=True) as response:
+                if response.ok:
+                    disposition = response.headers.get("Content-Disposition", "")
+                    mime = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+                    if disposition.partition(";")[0].strip().lower() == "attachment" or disposition_name(disposition):
+                        return False
+                    if mime.startswith(("video/", "audio/")) or "mpegurl" in mime or mime == "application/dash+xml":
+                        return True
+                    if mime and mime not in ("text/html", "application/xhtml+xml"):
+                        return False
+        except requests.RequestException:
+            pass
+
+        # Generic extraction can return an arbitrary binary URL as "unknown_video".
         try:
             with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
-                ydl.extract_info(url, download=False, process=False)
+                info = ydl.extract_info(url, download=False, process=False)
+            if not info:
+                return False
+            if info.get("direct") and info.get("ext") in (None, "unknown_video"):
+                return False
             return True
         except Exception:
             return False
