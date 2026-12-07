@@ -3,6 +3,7 @@ download_manager.py – Manages the list of downloads, scheduling, and task crea
 """
 
 import os
+from uuid import uuid4
 import threading
 import datetime
 from urllib.parse import urlsplit
@@ -17,13 +18,84 @@ from video_downloader import VideoDownloadTask
 
 
 class DownloadManager:
-    def __init__(self, logger: Logger, settings: SettingsManager):
+    def __init__(self, logger: Logger, settings: SettingsManager, history=None):
         self.logger = logger
         self.settings = settings
         self.tasks = []
         self._pending = []
         self._active = set()
         self._lock = threading.Lock()
+        self._closing = False
+        self.history = history
+        if history is not None:
+            self._restore_history()
+
+    def _restore_history(self):
+        for task_id, record in self.history.records():
+            schedule = record["schedule"]
+            args = dict(url=record["url"], dest_folder=record["folder"], file_name=record["requested"],
+                        schedule_time=datetime.datetime.fromisoformat(schedule) if schedule else None,
+                        logger=self.logger, settings=self.settings)
+            if record["kind"] == "video":
+                task = VideoDownloadTask(**args, resolution=record["resolution"])
+            elif record["kind"] == "file":
+                task = SegmentedDownloadTask(**args, num_segments=record["segments"])
+            else:
+                raise ValueError("Unknown task type in download history")
+            task.task_id = task_id
+            task.file_name = record["name"]
+            task.date_added = datetime.datetime.fromisoformat(record["added"])
+            task.file_size = record["size"]
+            task.size_is_estimate = record["estimated"]
+            task.final_filepath = record["output"]
+            task.saved_progress = record["progress"]
+            if isinstance(task, VideoDownloadTask):
+                task.downloaded_bytes = record["received"]
+            status = record["status"]
+            task.status = status if status in ("Scheduled", "Completed", "Error") else "Stopped"
+            self.tasks.append(task)
+
+    def checkpoint(self):
+        if self.history is None:
+            return
+        records = []
+        for task in self.get_all_tasks():
+            video = isinstance(task, VideoDownloadTask)
+            progress = getattr(task, "saved_progress", 0)
+            if task.status == "Completed":
+                progress = 100
+            elif video and task.file_size and task.downloaded_bytes:
+                progress = min(99, 100 * task.downloaded_bytes // task.file_size)
+            elif not video and task.file_size and task._segments:
+                received = sum(part.downloaded for part in task._segments)
+                progress = min(99, 100 * received // task.file_size)
+            records.append((task.task_id, dict(
+                kind="video" if video else "file", url=task.url, folder=task.dest_folder,
+                requested=task._requested_name, name=task.file_name, added=task.date_added.isoformat(),
+                schedule=task.schedule_time.isoformat() if task.schedule_time else None,
+                segments=None if video else task.num_segments, resolution=task.resolution if video else None,
+                status=task.status, size=task.file_size, estimated=task.size_is_estimate,
+                progress=progress, output=task.final_filepath,
+                received=task.downloaded_bytes if video else None,
+            )))
+        self.history.save(records)
+
+    def begin_shutdown(self):
+        with self._lock:
+            self._closing = True
+            for task in self.tasks:
+                if task.status not in ("Completed", "Scheduled", "Error", "Stopped"):
+                    self._stop(task)
+                elif task in self._active:
+                    task._stop_event.set()
+
+    def end_shutdown(self):
+        with self._lock:
+            self._closing = False
+
+    def workers_finished(self):
+        with self._lock:
+            return not self._active
 
     def _is_video_url(self, url):
         parsed = urlsplit(url)
@@ -64,7 +136,7 @@ class DownloadManager:
 
     def add_download(self, url, dest_folder, file_name, segments, schedule_time,
                      resolution="Best", on_created=None):
-        dest_folder = dest_folder or self.settings.default_download_dir
+        dest_folder = os.path.abspath(dest_folder or self.settings.default_download_dir)
         os.makedirs(dest_folder, exist_ok=True)
         task_args = {
             "url": url, "dest_folder": dest_folder, "file_name": file_name,
@@ -73,20 +145,29 @@ class DownloadManager:
         if self._is_video_url(url):
             self.logger.log(f"Using Video Downloader for: {url}")
             task = VideoDownloadTask(**task_args, resolution=resolution)
+            task.task_id = uuid4().hex
         else:
             self.logger.log(f"Using Segmented Downloader for: {url}")
             task = SegmentedDownloadTask(**task_args, num_segments=segments)
 
+        scheduled = schedule_time and schedule_time > datetime.datetime.now()
+        if scheduled:
+            task.update_status("Scheduled")
         with self._lock:
             self.tasks.append(task)
+        try:
+            self.checkpoint()
+        except Exception:
+            with self._lock:
+                self.tasks.remove(task)
+            raise
         if on_created is not None:
             on_created(task)
-        if not schedule_time or schedule_time <= datetime.datetime.now():
+        if scheduled:
+            self.logger.log(f"Download scheduled for {task.file_name} at {schedule_time}")
+        else:
             with self._lock:
                 self._enqueue(task)
-        else:
-            task.update_status("Scheduled")
-            self.logger.log(f"Download scheduled for {task.file_name} at {schedule_time}")
         return task
 
     def _enqueue(self, task):
@@ -98,6 +179,8 @@ class DownloadManager:
         self._dispatch()
 
     def _dispatch(self):
+        if self._closing:
+            return
         limit = max(1, int(self.settings.max_concurrent_downloads))
         for task in self._pending.copy():
             if len(self._active) >= limit:
@@ -135,12 +218,23 @@ class DownloadManager:
 
     def remove_task(self, task):
         with self._lock:
+            if task not in self.tasks:
+                return
             self._stop(task)
-            if task in self.tasks:
-                self.tasks.remove(task)
+            index = self.tasks.index(task)
+            self.tasks.pop(index)
             cleanup = task not in self._active
+        try:
+            self.checkpoint()
+        except Exception:
+            with self._lock:
+                self.tasks.insert(index, task)
+            raise
         if cleanup and isinstance(task, SegmentedDownloadTask):
-            task.discard_parts()
+            try:
+                task.discard_parts()
+            except OSError as exc:
+                self.logger.error(f"Could not remove temporary parts: {exc}")
 
     def resume_task(self, task):
         with self._lock:
@@ -152,7 +246,8 @@ class DownloadManager:
     def _stop(self, task):
         if task in self._pending:
             self._pending.remove(task)
-        task.stop()
+        if task.status != "Completed":
+            task.stop()
 
     def stop_task(self, task, pause_only=False):
         with self._lock:

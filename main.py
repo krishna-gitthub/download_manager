@@ -6,7 +6,8 @@ Run with: python main.py
 
 import sys
 import traceback
-from PyQt5.QtWidgets import QApplication
+import sqlite3
+from PyQt5.QtWidgets import QApplication, QMessageBox
 from main_window import IDMMainWindow
 
 # Global exception hook to capture and display any unhandled exceptions.
@@ -20,9 +21,13 @@ def exception_hook(exctype, value, tb):
 def main():
     sys.excepthook = exception_hook
     app = QApplication(sys.argv)
-    window = IDMMainWindow()
+    try:
+        window = IDMMainWindow()
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as exc:
+        QMessageBox.critical(None, "Cannot open download history", str(exc))
+        return 1
     window.show()
     sys.exit(app.exec_())
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

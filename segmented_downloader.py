@@ -3,6 +3,8 @@ segmented_downloader.py - Handles segmented HTTP/FTP downloads.
 """
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
+import json
+from uuid import uuid4
 from file_metadata import inspect_response, suggested_name
 import shutil
 import tempfile
@@ -28,8 +30,7 @@ class SegmentedDownloadTask(BaseDownloadTask):
         self._requested_name = file_name
         if not self.file_name:
             self.file_name = os.path.basename(urlsplit(self.url).path)
-        self._part_dir = None
-        self._version = None
+        self.task_id = uuid4().hex
         self._segments = []
         self._run_lock = threading.Lock()
         self._attempt_stop = threading.Event()
@@ -40,11 +41,33 @@ class SegmentedDownloadTask(BaseDownloadTask):
             self._pause_event.clear()
             self.update_status("Paused")
 
+    @property
+    def _part_dir(self):
+        return Path(self.dest_folder, ".download-" + self.task_id)
+
     def discard_parts(self):
         with self._run_lock:
-            if self._part_dir is not None:
-                self._part_dir.cleanup()
-                self._part_dir = None
+            if self._part_dir.exists():
+                shutil.rmtree(self._part_dir)
+
+    def _prepare_parts(self):
+        # A partial file may outlive its Python process. Verify its origin before use.
+        folder = self._part_dir
+        manifest = folder / "source.json"
+        version = [self.url, self._etag, self._expected_size, self.num_segments, self.file_name]
+        if folder.exists():
+            try:
+                previous = json.loads(manifest.read_text(encoding="utf-8"))
+            except (FileNotFoundError, ValueError):
+                previous = None
+            if self._etag and previous == version:
+                return
+            shutil.rmtree(folder)
+        folder.mkdir()
+        with manifest.open("x", encoding="utf-8") as handle:
+            json.dump(version, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
 
     def stop(self):
         super().stop()
@@ -64,14 +87,7 @@ class SegmentedDownloadTask(BaseDownloadTask):
             self._fetch_file_info()
             if self._attempt_stop.is_set(): return
             
-            version = (self.url, self._etag, self._expected_size)
-            if self._part_dir is not None and (not self._etag or version != self._version):
-                self._part_dir.cleanup()
-                self._part_dir = None
-            if self._part_dir is None:
-                self._part_dir = tempfile.TemporaryDirectory(prefix=".download-", dir=self.dest_folder,
-                                                             ignore_cleanup_errors=True)
-            self._version = version
+            self._prepare_parts()
             self._create_segments()
             self.update_status("Downloading")
             
@@ -90,11 +106,10 @@ class SegmentedDownloadTask(BaseDownloadTask):
             if self._attempt_stop.is_set():
                 return
             self._merge_segments()
-            if self._attempt_stop.is_set():
+            if not self.final_filepath:
                 return
             try:
-                self._part_dir.cleanup()
-                self._part_dir = None
+                shutil.rmtree(self._part_dir)
             except OSError as exc:
                 self.logger.log(f"Could not remove temporary parts: {exc}")
             self.update_status("Completed")
@@ -144,7 +159,7 @@ class SegmentedDownloadTask(BaseDownloadTask):
             raise IOError(f"Network error: {e}")
 
     def _segment(self, start, end):
-        return Segment(self.url, self._part_dir.name, self.file_name, start, end,
+        return Segment(self.url, self._part_dir, self.file_name, start, end,
                        self.logger, self.settings, file_size=self._expected_size, etag=self._etag)
 
     def _create_segments(self):
@@ -225,7 +240,8 @@ class SegmentedDownloadTask(BaseDownloadTask):
             staging_path = None
             self.final_filepath = str(candidate)
             self.file_name = candidate.name
-            self.signals.file_info.emit(self, self.file_name, candidate.stat().st_size, False)
+            self.file_size = candidate.stat().st_size
+            self.signals.file_info.emit(self, self.file_name, self.file_size, False)
         finally:
             if staging_path is not None:
                 os.remove(staging_path)

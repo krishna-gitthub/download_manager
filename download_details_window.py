@@ -72,15 +72,15 @@ class DownloadDetailsWindow(QDialog):
     def update_status(self, status):
         """Public method to update the status from the main window."""
         self.status_label.setText(f"<b>Status:</b> {status}")
+        self.stop_btn.setEnabled(status in ("Downloading", "Paused", "Queued", "Scheduled", "Initializing"))
         if status == "Downloading":
             self.pause_resume_btn.setText("Pause")
             self.pause_resume_btn.setEnabled(True)
-        elif status == "Paused":
+        elif status in ("Paused", "Stopped", "Error"):
             self.pause_resume_btn.setText("Resume")
             self.pause_resume_btn.setEnabled(True)
         else:
             self.pause_resume_btn.setEnabled(False)
-            self.stop_btn.setEnabled(False)
 
     def update_file_info(self, file_name, file_size, estimated=False):
         """Public method to update file info."""
@@ -103,7 +103,7 @@ class DownloadDetailsWindow(QDialog):
     def toggle_pause_resume(self):
         if self.task.status == "Downloading":
             self.download_manager.stop_task(self.task, pause_only=True)
-        elif self.task.status == "Paused":
+        elif self.task.status in ("Paused", "Stopped", "Error"):
             self.download_manager.resume_task(self.task)
 
     def stop_download(self):

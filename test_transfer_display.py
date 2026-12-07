@@ -24,7 +24,7 @@ class TransferDisplayTests(unittest.TestCase):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(folder.name)
         with patch("main_window.Logger"):
-            self.window = IDMMainWindow()
+            self.window = IDMMainWindow(Path(folder.name, "history.sqlite3"))
         self.window.clipboard_timer.stop()
         self.window.schedule_timer.stop()
         self.addCleanup(self.window.close)

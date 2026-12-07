@@ -5,6 +5,8 @@ main_window.py – Main window for IDM Clone Professional Edition.
 
 import sys
 import datetime
+import sqlite3
+from download_history import DownloadHistory, history_path
 import re
 import os
 from size_display import format_bytes
@@ -99,16 +101,24 @@ class AddUrlDialog(QDialog):
 # MAIN WINDOW CLASS
 # ==============================================================================
 class IDMMainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, database_path=None):
         super().__init__()
         self.setWindowTitle("IDM Clone - Professional Edition")
         self.resize(900, 600)
         self.settings = SettingsManager()
         self.logger = Logger()
-        self.download_manager = DownloadManager(self.logger, self.settings)
+        self.history = DownloadHistory(database_path or history_path())
+        try:
+            self.download_manager = DownloadManager(self.logger, self.settings, self.history)
+        except Exception:
+            self.history.close()
+            raise
+        self._closing = False
         self.details_windows = {}
         self.task_row_map = {}
         self.init_ui()
+        for task in self.download_manager.get_all_tasks():
+            self.add_task_to_table(task)
         self.setup_timers()
 
     def init_ui(self):
@@ -164,6 +174,21 @@ class IDMMainWindow(QMainWindow):
         self.schedule_timer = QTimer(self)
         self.schedule_timer.timeout.connect(self.download_manager.check_scheduled_downloads)
         self.schedule_timer.start(5000)
+        self.history_timer = QTimer(self)
+        self.history_timer.timeout.connect(self.save_history)
+        self.history_timer.start(2000)
+
+    def save_history(self):
+        try:
+            self.download_manager.checkpoint()
+            if getattr(self, "_history_error", False):
+                self.statusBar().clearMessage()
+            self._history_error = False
+            return True
+        except (OSError, sqlite3.Error) as exc:
+            self.statusBar().showMessage(f"Could not save download history: {exc}")
+            self._history_error = True
+            return False
 
     def add_task_to_table(self, task):
         row = self.table.rowCount()
@@ -174,7 +199,10 @@ class IDMMainWindow(QMainWindow):
         self.table.setItem(row, 0, name_item)
         self.table.setItem(row, 2, QTableWidgetItem(task.status))
         progress_bar = QProgressBar()
-        progress_bar.setValue(0)
+        progress = getattr(task, "saved_progress", 0)
+        progress_bar.setRange(0, 0 if progress < 0 else 100)
+        if progress >= 0:
+            progress_bar.setValue(progress)
         progress_bar.setTextVisible(True)
         self.table.setCellWidget(row, 3, progress_bar)
         self.table.setItem(row, 4, QTableWidgetItem("0 KB/s"))
@@ -194,6 +222,7 @@ class IDMMainWindow(QMainWindow):
     def on_task_progress(self, task, progress, speed_kbs, eta_str):
         if task not in self.task_row_map or task.status != "Downloading":
             return
+        task.saved_progress = progress
         self._show_transfer(task, progress, self.human_readable_speed(speed_kbs), eta_str)
 
     def _show_transfer(self, task, progress, speed_text, eta_text):
@@ -240,6 +269,8 @@ class IDMMainWindow(QMainWindow):
                 self.on_task_file_info(task, os.path.basename(final_path), task.file_size)
 
     def on_task_error(self, task, error_message):
+        if self._closing or task not in self.task_row_map:
+            return
         message = re.sub(r"\x1b\[[0-9;]*m", "", error_message)
         if "HTTP Error 429" in message:
             message = "The site is rate-limiting downloads. Pause requests and retry later.\n\n" + message
@@ -259,11 +290,14 @@ class IDMMainWindow(QMainWindow):
         dialog = AddUrlDialog(self.settings.default_download_dir, prefill_url)
         if dialog.exec_() == QDialog.Accepted:
             info = dialog.get_info()
-            self.download_manager.add_download(
-                info['url'], info['dest_folder'], info['file_name'],
-                info['segments'], info['schedule_time'], resolution=info['resolution'],
-                on_created=self.add_task_to_table,
-            )
+            try:
+                self.download_manager.add_download(
+                    info['url'], info['dest_folder'], info['file_name'],
+                    info['segments'], info['schedule_time'], resolution=info['resolution'],
+                    on_created=self.add_task_to_table,
+                )
+            except (OSError, sqlite3.Error) as exc:
+                QMessageBox.critical(self, "Could not add download", str(exc))
 
     def open_details_window(self, task):
         if task not in self.details_windows:
@@ -298,12 +332,16 @@ class IDMMainWindow(QMainWindow):
                                          f"Are you sure you want to delete this download?\n({task.file_name})",
                                          QMessageBox.Yes | QMessageBox.No)
             if reply == QMessageBox.Yes:
+                try:
+                    self.download_manager.remove_task(task)
+                except (OSError, sqlite3.Error) as exc:
+                    QMessageBox.critical(self, "Could not delete download", str(exc))
+                    return
                 row_to_remove = self.task_row_map.pop(task, -1)
                 details = self.details_windows.pop(task, None)
                 if details is not None:
                     details.close()
                     details.deleteLater()
-                self.download_manager.remove_task(task)
                 if row_to_remove != -1:
                     self.table.removeRow(row_to_remove)
                     for t, r in self.task_row_map.items():
@@ -334,7 +372,32 @@ class IDMMainWindow(QMainWindow):
                                 "IDM Clone - Professional Edition\nRefactored for Stability and Performance.")
 
     def closeEvent(self, event):
-        self.download_manager.stop_all_tasks()
+        if self.history.db is None:
+            event.accept()
+            return
+        if not self._closing:
+            self._closing = True
+            self.clipboard_timer.stop()
+            self.schedule_timer.stop()
+            self.history_timer.stop()
+            self.setEnabled(False)
+            self.statusBar().showMessage("Saving downloads and waiting for transfers to stop…")
+            self.download_manager.begin_shutdown()
+        if not self.download_manager.workers_finished():
+            event.ignore()
+            QTimer.singleShot(100, self.close)
+            return
+        if not self.save_history():
+            event.ignore()
+            self._closing = False
+            self.download_manager.end_shutdown()
+            self.setEnabled(True)
+            self.clipboard_timer.start()
+            self.schedule_timer.start()
+            self.history_timer.start()
+            QMessageBox.warning(self, "History could not be saved", self.statusBar().currentMessage())
+            return
+        self.history.close()
         event.accept()
 
     # --- HELPER METHODS ---
