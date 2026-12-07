@@ -34,11 +34,13 @@ class VideoDownloadTask(BaseDownloadTask):
 
     def start(self):
         """Launches the download process in a separate thread."""
-        thread = threading.Thread(target=self._run_download, daemon=True)
+        thread = threading.Thread(target=self.run_download, daemon=True)
         thread.start()
 
-    def _run_download(self):
+    def run_download(self):
         """The main download logic that runs in a background thread."""
+        if self._stop_event.is_set():
+            return
         self.update_status("Initializing")
         
         # We generally want the output to be mp4, but we let yt-dlp handle the extension logic

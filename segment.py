@@ -22,13 +22,14 @@ class Segment:
     MAX_ATTEMPTS = 10
 
     def __init__(self, url, dest_folder, file_name, start, end, logger, settings,
-                 file_size=None):
+                 file_size=None, etag=None):
         self.file_name = file_name
         self.url = url
         self.start = start
         self.end = end
         self.logger = logger
         self.settings = settings
+        self.etag = etag
         self.file_size = file_size
         self.ranged = end is not None
         self.downloaded = 0
@@ -59,8 +60,12 @@ class Segment:
                 first = self.start + offset
                 if self.ranged:
                     headers["Range"] = f"bytes={first}-{self.end}"
+                if self.etag:
+                    headers["If-Match"] = self.etag
                 try:
                     with session.get(self.url, headers=headers, stream=True, timeout=(10, 30)) as response:
+                        if response.status_code == 412 or (self.etag and response.headers.get("ETag", self.etag) != self.etag):
+                            raise ValueError("The remote file changed. Resume to download the new version.")
                         response.raise_for_status()
                         check_file_response(response, self.file_name)
                         if self.ranged and response.status_code == 200:

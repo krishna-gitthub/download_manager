@@ -1,0 +1,166 @@
+"""Run with python -m unittest test_segmented_downloads from the project directory."""
+import re
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from segmented_downloader import SegmentedDownloadTask
+from segment import Segment
+
+
+class SegmentedTests(unittest.TestCase):
+    def setUp(self):
+        self.payload = bytes(range(256)) * 4
+        self.mode = "range"
+        self.etag = '"v1"'
+        self.requests = []
+        case = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_HEAD(self):
+                self.send_response(200)
+                if case.etag:
+                    self.send_header("ETag", case.etag)
+                if case.mode != "unknown":
+                    self.send_header("Content-Length", str(len(case.payload)))
+                self.end_headers()
+
+            def do_GET(self):
+                body = case.payload
+                header = self.headers.get("Range")
+                case.requests.append(header)
+                if case.mode == "changed_during_transfer":
+                    if self.headers.get("If-Match") != '"v2"':
+                        self.send_error(412)
+                        return
+                if header and case.mode != "ignore":
+                    start, end = map(int, re.fullmatch(r"bytes=(\d+)-(\d+)", header).groups())
+                    if case.mode == "unsatisfiable":
+                        self.send_error(416)
+                        return
+                    if case.mode == "fail" and start == 256:
+                        self.send_error(503)
+                        return
+                    self.send_response(206)
+                    reported = start + 1 if case.mode == "wrong" else start
+                    self.send_header("Content-Range", f"bytes {reported}-{end}/{len(body)}")
+                    body = body[start:end + 1]
+                else:
+                    self.send_response(200)
+                if case.mode == "short":
+                    body = body[:-1]
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name, "test.bin")
+        self.task = SegmentedDownloadTask(f"http://127.0.0.1:{server.server_port}/test.bin",
+                                          folder.name, self.path.name, 4, None, Mock(),
+                                          SimpleNamespace(user_agent="regression-test"))
+        self.states = []
+        self.task.signals.status_changed.connect(lambda task, status: self.states.append(status))
+
+    def check_success(self):
+        self.task.start()
+        self.assertEqual(self.task.status, "Completed")
+        self.assertEqual(Path(self.task.final_filepath).read_bytes(), self.payload)
+
+    def check_failure(self):
+        self.task.start()
+        self.assertEqual(self.task.status, "Error")
+        self.assertNotIn("Completed", self.states)
+
+    def test_ranges_ignored(self):
+        self.mode = "ignore"
+        self.check_success()
+        self.assertEqual(self.requests.count(None), 1)
+
+    def test_failed_publish_preserves_destination_and_parts(self):
+        self.path.write_bytes(b"previous download")
+        with patch("segmented_downloader.os.replace", side_effect=PermissionError("busy")):
+            self.check_failure()
+        self.assertEqual(self.path.read_bytes(), b"previous download")
+        self.assertEqual(len(list(self.path.parent.glob(".download-*/*.part_*"))), 4)
+        self.requests.clear()
+        self.check_success()
+        self.assertEqual(self.requests, [])
+
+    def test_failed_worker_and_retry(self):
+        self.mode = "fail"
+        with patch.object(Segment, "MAX_ATTEMPTS", 2):
+            self.check_failure()
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self.requests.count("bytes=256-511"), 2)
+        self.assertTrue(any(p.stat().st_size == 256 for p in self.path.parent.glob(".download-*/*.part_*")))
+        self.mode = "range"
+        self.check_success()
+
+    def test_incorrect_range(self):
+        self.mode = "wrong"
+        self.check_failure()
+        self.assertFalse(self.path.exists())
+
+    def test_incorrect_length(self):
+        self.mode = "short"
+        self.check_failure()
+        self.assertFalse(self.path.exists())
+
+    def test_short_file(self):
+        self.payload = b"a"
+        self.check_success()
+
+    def test_empty_file(self):
+        self.payload = b""
+        self.check_success()
+
+    def test_unknown_size(self):
+        self.mode = "unknown"
+        self.check_success()
+
+    def test_range_rejected(self):
+        self.mode = "unsatisfiable"
+        self.check_failure()
+        self.assertFalse(self.path.exists())
+
+    def test_partial_resume(self):
+        with patch("segmented_downloader.os.replace", side_effect=PermissionError("busy")):
+            self.check_failure()
+        part = next(self.path.parent.glob(".download-*/*.part_0-255"))
+        part.write_bytes(self.payload[:64])
+        self.check_success()
+        self.assertIn("bytes=64-255", self.requests)
+
+    def test_changed_etag_same_size(self):
+        with patch("segmented_downloader.os.replace", side_effect=PermissionError("busy")):
+            self.check_failure()
+        self.etag = '"v2"'
+        self.payload = bytes(reversed(self.payload))
+        self.check_success()
+
+    def test_weak_or_absent_etag_uses_one_full_response(self):
+        for tag in (None, 'W/"v1"'):
+            self.task.update_status("Queued")
+            self.etag = tag
+            self.requests.clear()
+            self.check_success()
+            self.assertEqual(self.requests, [None])
+
+    def test_change_between_metadata_and_range_request(self):
+        self.mode = "changed_during_transfer"
+        self.check_failure()
+        self.assertFalse(self.path.exists())
+        self.etag = '"v2"'
+        self.check_success()
