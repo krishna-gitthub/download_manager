@@ -192,23 +192,36 @@ class IDMMainWindow(QMainWindow):
             self.on_task_finished(task)
 
     def on_task_progress(self, task, progress, speed_kbs, eta_str):
-        if task in self.task_row_map:
-            row = self.task_row_map[task]
-            bar = self.table.cellWidget(row, 3)
-            bar.setRange(0, 0 if progress < 0 else 100)
-            if progress >= 0:
-                bar.setValue(progress)
-            self.table.setItem(row, 4, QTableWidgetItem(self.human_readable_speed(speed_kbs)))
-            self.table.setItem(row, 5, QTableWidgetItem(eta_str))
-            if task in self.details_windows:
-                self.details_windows[task].update_progress(progress, speed_kbs, eta_str)
+        if task not in self.task_row_map or task.status != "Downloading":
+            return
+        self._show_transfer(task, progress, self.human_readable_speed(speed_kbs), eta_str)
+
+    def _show_transfer(self, task, progress, speed_text, eta_text):
+        row = self.task_row_map[task]
+        bar = self.table.cellWidget(row, 3)
+        bar.setRange(0, 0 if progress < 0 else 100)
+        if progress >= 0:
+            bar.setValue(progress)
+        self.table.item(row, 4).setText(speed_text)
+        self.table.item(row, 5).setText(eta_text)
+        if task in self.details_windows:
+            self.details_windows[task].update_progress(progress, speed_text, eta_text)
+
+    def _displayed_progress(self, row):
+        bar = self.table.cellWidget(row, 3)
+        return -1 if bar.maximum() == 0 else bar.value()
 
     def on_task_status_changed(self, task, status):
-        if task in self.task_row_map:
-            row = self.task_row_map[task]
-            self.table.setItem(row, 2, QTableWidgetItem(status))
-            if task in self.details_windows:
-                self.details_windows[task].update_status(status)
+        if task not in self.task_row_map or status != task.status:
+            return
+        row = self.task_row_map[task]
+        self.table.item(row, 2).setText(status)
+        if status != "Downloading":
+            complete = status == "Completed"
+            progress = 100 if complete else self._displayed_progress(row)
+            self._show_transfer(task, progress, "0 KB/s", "00:00:00" if complete else "N/A")
+        if task in self.details_windows:
+            self.details_windows[task].update_status(status)
 
     def on_task_file_info(self, task, file_name, file_size, estimated=False):
         if task in self.task_row_map:
@@ -219,29 +232,19 @@ class IDMMainWindow(QMainWindow):
                 self.details_windows[task].update_file_info(file_name, file_size, estimated)
 
     def on_task_finished(self, task):
-        if task in self.task_row_map:
-            row = self.task_row_map[task]
-            self.table.setItem(row, 2, QTableWidgetItem("Completed"))
-            bar = self.table.cellWidget(row, 3)
-            bar.setRange(0, 100)
-            bar.setValue(100)
+        if task in self.task_row_map and task.status == "Completed":
+            self.on_task_status_changed(task, "Completed")
             final_path = task.final_filepath
             if final_path and os.path.isfile(final_path):
                 task.file_size = os.path.getsize(final_path)
                 self.on_task_file_info(task, os.path.basename(final_path), task.file_size)
-            if task in self.details_windows:
-                self.details_windows[task].update_status("Completed")
 
     def on_task_error(self, task, error_message):
         message = re.sub(r"\x1b\[[0-9;]*m", "", error_message)
         if "HTTP Error 429" in message:
             message = "The site is rate-limiting downloads. Pause requests and retry later.\n\n" + message
+        self.on_task_status_changed(task, "Error")
         QMessageBox.critical(self, "Download Error", f"{task.file_name or task.url}\n\n{message}")
-        if task in self.task_row_map:
-            row = self.task_row_map[task]
-            self.table.setItem(row, 2, QTableWidgetItem("Error"))
-            if task in self.details_windows:
-                self.details_windows[task].update_status("Error")
 
     def get_selected_task(self):
         selected_rows = self.table.selectionModel().selectedRows()
@@ -263,14 +266,15 @@ class IDMMainWindow(QMainWindow):
             )
 
     def open_details_window(self, task):
-        if task in self.details_windows and self.details_windows[task].isVisible():
-            self.details_windows[task].raise_()
-            self.details_windows[task].activateWindow()
-        else:
-            details_win = DownloadDetailsWindow(task, self.download_manager, self.logger)
-            details_win.show()
-            details_win.destroyed.connect(lambda: self.details_windows.pop(task, None))
-            self.details_windows[task] = details_win
+        if task not in self.details_windows:
+            self.details_windows[task] = DownloadDetailsWindow(task, self.download_manager, self.logger, self)
+        details = self.details_windows[task]
+        row = self.task_row_map[task]
+        details.update_progress(self._displayed_progress(row), self.table.item(row, 4).text(),
+                                self.table.item(row, 5).text())
+        details.show()
+        details.raise_()
+        details.activateWindow()
 
     def on_table_double_click(self, row, col):
         task = self.table.item(row, 0).data(Qt.UserRole)
@@ -295,6 +299,10 @@ class IDMMainWindow(QMainWindow):
                                          QMessageBox.Yes | QMessageBox.No)
             if reply == QMessageBox.Yes:
                 row_to_remove = self.task_row_map.pop(task, -1)
+                details = self.details_windows.pop(task, None)
+                if details is not None:
+                    details.close()
+                    details.deleteLater()
                 self.download_manager.remove_task(task)
                 if row_to_remove != -1:
                     self.table.removeRow(row_to_remove)

@@ -11,8 +11,8 @@ import os
 from size_display import format_bytes
 
 class DownloadDetailsWindow(QDialog):
-    def __init__(self, task, download_manager, logger):
-        super().__init__()
+    def __init__(self, task, download_manager, logger, parent=None):
+        super().__init__(parent)
         self.task = task
         self.download_manager = download_manager
         self.logger = logger
@@ -87,12 +87,12 @@ class DownloadDetailsWindow(QDialog):
         self.setWindowTitle(f"Details - {os.path.basename(file_name)}")
         self.size_label.setText(f"<b>File Size:</b> {format_bytes(file_size, estimated)}")
 
-    def update_progress(self, progress, speed_kbs, eta_str):
+    def update_progress(self, progress, speed_text, eta_str):
         """Public method to update progress from the main window."""
         self.progress_bar.setRange(0, 0 if progress < 0 else 100)
         if progress >= 0:
             self.progress_bar.setValue(progress)
-        self.speed_label.setText(f"<b>Speed:</b> {speed_kbs:.1f} KB/s")
+        self.speed_label.setText(f"<b>Speed:</b> {speed_text}")
         self.eta_label.setText(f"<b>Time Left:</b> {eta_str}")
         
         downloaded_bytes = getattr(self.task, "downloaded_bytes", None)
