@@ -71,8 +71,11 @@ class DownloadDetailsWindow(QDialog):
 
     def update_status(self, status):
         """Public method to update the status from the main window."""
-        self.status_label.setText(f"<b>Status:</b> {status}")
-        self.stop_btn.setEnabled(status in ("Downloading", "Paused", "Queued", "Scheduled", "Initializing"))
+        text = status
+        if status == "Completed" and getattr(self.task, "expected_sha256", ""):
+            text = "Completed (SHA-256 verified)"
+        self.status_label.setText(f"<b>Status:</b> {text}")
+        self.stop_btn.setEnabled(status in ("Downloading", "Paused", "Queued", "Scheduled", "Initializing", "Merging"))
         if status == "Downloading":
             self.pause_resume_btn.setText("Pause")
             self.pause_resume_btn.setEnabled(True)
@@ -99,6 +102,9 @@ class DownloadDetailsWindow(QDialog):
         if downloaded_bytes is None and self.task.file_size and progress >= 0:
             downloaded_bytes = self.task.file_size * progress / 100
         self.downloaded_label.setText(f"<b>Downloaded:</b> {format_bytes(downloaded_bytes)}")
+
+    def show_merge_bytes(self, copied, total):
+        self.downloaded_label.setText(f"<b>Merged:</b> {format_bytes(copied)} of {format_bytes(total)}")
 
     def toggle_pause_resume(self):
         if self.task.status == "Downloading":

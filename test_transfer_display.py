@@ -9,7 +9,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtWidgets import QApplication
 
-from main_window import IDMMainWindow
+from main_window import IDMMainWindow, AddUrlDialog
 from segmented_downloader import SegmentedDownloadTask
 
 
@@ -78,3 +78,26 @@ class TransferDisplayTests(unittest.TestCase):
             self.task.update_status("Error")
             self.task.signals.error.emit(self.task, "Transfer failed")
         self.check_view(34, "0 KB/s", "N/A")
+
+    def test_merge_progress_uses_large_byte_counts(self):
+        self.task.file_size = 16 * 1024 ** 3
+        self.task.update_status("Merging")
+        self.window.open_details_window(self.task)
+        self.task.signals.merge_progress.emit(self.task, 4 * 1024 ** 3, self.task.file_size)
+        self.check_view(25, "0 KB/s", "N/A")
+        label = self.window.details_windows[self.task].downloaded_label.text()
+        self.assertIn("4.00 GB of 16.00 GB", label)
+        self.task.signals.progress.emit(self.task, 99, 1000, "00:00:01")
+        self.check_view(25, "0 KB/s", "N/A")
+
+    def test_invalid_checksum_keeps_dialog_open(self):
+        dialog = AddUrlDialog(os.getcwd(), "https://example.invalid/file")
+        dialog.hash_edit.setText("not a checksum")
+        with patch("main_window.QMessageBox.warning") as warning:
+            dialog.accept()
+        warning.assert_called_once()
+        self.assertFalse(dialog.result())
+        dialog.hash_edit.setText("AB" * 32)
+        dialog.accept()
+        self.assertTrue(dialog.result())
+        self.assertEqual(dialog.get_info()["expected_sha256"], "AB" * 32)

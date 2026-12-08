@@ -12,6 +12,9 @@ class TaskSignals(QObject):
     # Emits (task, progress_percent, speed_kbs, eta_str)
     progress = pyqtSignal(object, int, float, str)
     
+    # Python integers keep byte counts above 2 GiB intact.
+    merge_progress = pyqtSignal(object, object, object)
+
     # Emits (task, status_string)
     status_changed = pyqtSignal(object, str)
 

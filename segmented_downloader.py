@@ -4,6 +4,8 @@ segmented_downloader.py - Handles segmented HTTP/FTP downloads.
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 import json
+import hashlib
+from size_display import format_bytes
 from uuid import uuid4
 from file_metadata import inspect_response, suggested_name
 import shutil
@@ -23,9 +25,18 @@ def is_library_page(url):
     return (parsed.hostname or "").lower().rstrip(".") in ("chatgpt.com", "www.chatgpt.com") and parsed.path.rstrip("/") == "/library"
 
 
+def normalize_sha256(value):
+    digest = (value or "").strip().lower()
+    if digest and not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("Enter the 64 hexadecimal characters of the expected SHA-256, or leave it blank.")
+    return digest
+
+
 class SegmentedDownloadTask(BaseDownloadTask):
-    def __init__(self, url, dest_folder, file_name, num_segments, schedule_time, logger, settings):
+    def __init__(self, url, dest_folder, file_name, num_segments, schedule_time, logger, settings, expected_sha256=""):
         super().__init__(url, dest_folder, file_name, schedule_time, logger, settings)
+        self.expected_sha256 = normalize_sha256(expected_sha256)
+        self.merge_counts = (0, 0)
         self.num_segments = num_segments
         self._requested_name = file_name
         if not self.file_name:
@@ -201,7 +212,16 @@ class SegmentedDownloadTask(BaseDownloadTask):
             done.wait(1)
 
     def _merge_segments(self):
+        total = sum(seg.downloaded for seg in self._segments)
+        self.merge_counts = (0, total)
         self.update_status("Merging")
+        available = shutil.disk_usage(self.dest_folder).free
+        if available < total:
+            raise OSError(f"Merging needs {format_bytes(total)} of free space in {self.dest_folder}. "
+                          f"Free another {format_bytes(total - available)}, then click Resume.")
+        digest = hashlib.sha256() if self.expected_sha256 else None
+        copied = 0
+        next_update = 0.0
         final_path = os.path.join(self.dest_folder, self.file_name)
         staging_path = None
         try:
@@ -214,13 +234,30 @@ class SegmentedDownloadTask(BaseDownloadTask):
                         raise IOError("Segment did not finish")
                     before = merged.tell()
                     with open(seg.temp_path, "rb") as part:
-                        shutil.copyfileobj(part, merged, length=1024 * 1024)
+                        while chunk := part.read(1024 * 1024):
+                            if self._attempt_stop.is_set():
+                                return
+                            merged.write(chunk)
+                            if digest is not None:
+                                digest.update(chunk)
+                            copied += len(chunk)
+                            now = time.monotonic()
+                            if now >= next_update or copied == total:
+                                self.merge_counts = (copied, total)
+                                self.signals.merge_progress.emit(self, copied, total)
+                                next_update = now + 0.2
                     if merged.tell() - before != seg.downloaded:
                         raise IOError("Segment size changed before merge")
             if self._expected_size is not None and os.path.getsize(staging_path) != self._expected_size:
                 raise IOError("Merged file size differs from expected size")
             if self._attempt_stop.is_set():
                 return
+            if digest is not None and digest.hexdigest() != self.expected_sha256:
+                # Invalidate these parts across restarts. A manual retry must fetch fresh bytes.
+                (self._part_dir / "source.json").unlink(missing_ok=True)
+                raise ValueError(f"SHA-256 mismatch.\nExpected: {self.expected_sha256}\n"
+                                 f"Received: {digest.hexdigest()}\n"
+                                 "Check the publisher’s hash. Resume will download a fresh copy.")
             target = Path(final_path)
             candidate = target
             index = 1

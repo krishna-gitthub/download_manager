@@ -1,4 +1,5 @@
 """Run with python -m unittest test_segmented_downloads from the project directory."""
+import hashlib
 import re
 import tempfile
 import threading
@@ -163,4 +164,48 @@ class SegmentedTests(unittest.TestCase):
         self.check_failure()
         self.assertFalse(self.path.exists())
         self.etag = '"v2"'
+        self.check_success()
+
+    def test_tampered_part_blocked_and_clean_retry(self):
+        self.task.expected_sha256 = hashlib.sha256(self.payload).hexdigest()
+        self.path.write_bytes(b"keep this destination")
+        with patch("segmented_downloader.os.replace", side_effect=PermissionError("busy")):
+            self.check_failure()
+        part = next(self.task._part_dir.glob("*.part_0-255"))
+        changed = bytearray(part.read_bytes())
+        changed[0] ^= 1
+        part.write_bytes(changed)
+        self.requests.clear()
+        self.check_failure()
+        self.assertEqual(self.requests, [])
+        self.assertEqual(self.path.read_bytes(), b"keep this destination")
+        self.assertEqual(list(self.path.parent.glob("* (1).*")), [])
+        self.assertFalse((self.task._part_dir / "source.json").exists())
+        self.check_success()
+        self.assertEqual(len(self.requests), 4)
+
+    def test_space_shortfall_before_staging_then_retry(self):
+        errors = []
+        self.task.signals.error.connect(lambda _, message: errors.append(message))
+        with patch("segmented_downloader.shutil.disk_usage", return_value=SimpleNamespace(free=128)), \
+             patch("segmented_downloader.tempfile.NamedTemporaryFile") as staging:
+            self.check_failure()
+            staging.assert_not_called()
+        self.assertIn("Free another 896 B", errors[-1])
+        self.requests.clear()
+        self.check_success()
+        self.assertEqual(self.requests, [])
+
+    def test_stop_during_merge(self):
+        self.payload *= 8192
+        self.task.signals.merge_progress.connect(lambda *_: self.task.stop())
+        self.task.start()
+        self.assertEqual(self.task.status, "Stopped")
+        self.assertFalse(self.path.exists())
+        self.assertEqual(list(self.path.parent.iterdir()), [self.task._part_dir])
+        self.assertTrue((self.task._part_dir / "source.json").is_file())
+
+    def test_verified_empty_file(self):
+        self.payload = b""
+        self.task.expected_sha256 = hashlib.sha256(b"").hexdigest()
         self.check_success()

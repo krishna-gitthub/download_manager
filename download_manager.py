@@ -39,7 +39,8 @@ class DownloadManager:
             if record["kind"] == "video":
                 task = VideoDownloadTask(**args, resolution=record["resolution"])
             elif record["kind"] == "file":
-                task = SegmentedDownloadTask(**args, num_segments=record["segments"])
+                task = SegmentedDownloadTask(**args, num_segments=record["segments"],
+                                             expected_sha256=record.get("expected_sha256", ""))
             else:
                 raise ValueError("Unknown task type in download history")
             task.task_id = task_id
@@ -76,6 +77,7 @@ class DownloadManager:
                 segments=None if video else task.num_segments, resolution=task.resolution if video else None,
                 status=task.status, size=task.file_size, estimated=task.size_is_estimate,
                 progress=progress, output=task.final_filepath,
+                expected_sha256=None if video else task.expected_sha256,
                 received=task.downloaded_bytes if video else None,
             )))
         self.history.save(records)
@@ -135,7 +137,7 @@ class DownloadManager:
             return False
 
     def add_download(self, url, dest_folder, file_name, segments, schedule_time,
-                     resolution="Best", on_created=None):
+                     resolution="Best", on_created=None, expected_sha256=""):
         dest_folder = os.path.abspath(dest_folder or self.settings.default_download_dir)
         os.makedirs(dest_folder, exist_ok=True)
         task_args = {
@@ -143,12 +145,14 @@ class DownloadManager:
             "schedule_time": schedule_time, "logger": self.logger, "settings": self.settings,
         }
         if self._is_video_url(url):
+            if expected_sha256 and expected_sha256.strip():
+                raise ValueError("SHA-256 verification is available for direct file downloads only.")
             self.logger.log(f"Using Video Downloader for: {url}")
             task = VideoDownloadTask(**task_args, resolution=resolution)
             task.task_id = uuid4().hex
         else:
             self.logger.log(f"Using Segmented Downloader for: {url}")
-            task = SegmentedDownloadTask(**task_args, num_segments=segments)
+            task = SegmentedDownloadTask(**task_args, num_segments=segments, expected_sha256=expected_sha256)
 
         scheduled = schedule_time and schedule_time > datetime.datetime.now()
         if scheduled:

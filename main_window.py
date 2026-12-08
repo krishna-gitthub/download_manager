@@ -19,6 +19,7 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, QTimer, QDateTime
 
 from download_manager import DownloadManager
+from segmented_downloader import normalize_sha256
 from settings import SettingsManager
 from logger import Logger
 from download_details_window import DownloadDetailsWindow
@@ -50,6 +51,10 @@ class AddUrlDialog(QDialog):
         layout.addWidget(QLabel("Custom File Name (optional):"))
         self.file_edit = QLineEdit()
         layout.addWidget(self.file_edit)
+        layout.addWidget(QLabel("Expected SHA-256 (optional, direct files):"))
+        self.hash_edit = QLineEdit()
+        self.hash_edit.setPlaceholderText("Paste the publisher’s 64-character SHA-256")
+        layout.addWidget(self.hash_edit)
         options_layout = QHBoxLayout()
         seg_layout = QVBoxLayout()
         seg_layout.addWidget(QLabel("Segments:"))
@@ -79,6 +84,15 @@ class AddUrlDialog(QDialog):
         btn_layout.addWidget(cancel_btn)
         layout.addLayout(btn_layout)
 
+    def accept(self):
+        try:
+            normalize_sha256(self.hash_edit.text())
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid SHA-256", str(exc))
+            self.hash_edit.setFocus()
+            return
+        super().accept()
+
     def browse_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Select Destination Folder", self.default_folder)
         if folder:
@@ -93,6 +107,7 @@ class AddUrlDialog(QDialog):
             "dest_folder": self.folder_edit.text().strip(),
             "file_name": self.file_edit.text().strip(),
             "segments": self.segments_spin.value(),
+            "expected_sha256": self.hash_edit.text().strip(),
             "schedule_time": schedule_dt,
             "resolution": self.resolution_combo.currentText()
         }
@@ -208,6 +223,7 @@ class IDMMainWindow(QMainWindow):
         self.table.setItem(row, 4, QTableWidgetItem("0 KB/s"))
         self.table.setItem(row, 5, QTableWidgetItem("N/A"))
         self.table.setItem(row, 6, QTableWidgetItem(task.date_added.strftime("%b %d, %Y %H:%M")))
+        task.signals.merge_progress.connect(self.on_merge_progress)
         task.signals.progress.connect(self.on_task_progress)
         task.signals.status_changed.connect(self.on_task_status_changed)
         task.signals.finished.connect(self.on_task_finished)
@@ -224,6 +240,14 @@ class IDMMainWindow(QMainWindow):
             return
         task.saved_progress = progress
         self._show_transfer(task, progress, self.human_readable_speed(speed_kbs), eta_str)
+
+    def on_merge_progress(self, task, copied, total):
+        if task not in self.task_row_map or task.status != "Merging":
+            return
+        percent = 100 * copied // total if total else 0
+        self._show_transfer(task, percent, "0 KB/s", "N/A")
+        if task in self.details_windows:
+            self.details_windows[task].show_merge_bytes(copied, total)
 
     def _show_transfer(self, task, progress, speed_text, eta_text):
         row = self.task_row_map[task]
@@ -244,10 +268,15 @@ class IDMMainWindow(QMainWindow):
         if task not in self.task_row_map or status != task.status:
             return
         row = self.task_row_map[task]
+        previous = self.table.item(row, 2).text()
         self.table.item(row, 2).setText(status)
-        if status != "Downloading":
+        if status == "Merging":
+            self.on_merge_progress(task, *task.merge_counts)
+        elif status != "Downloading":
             complete = status == "Completed"
             progress = 100 if complete else self._displayed_progress(row)
+            if previous == "Merging" and not complete:
+                progress = 99 if task.file_size else 0
             self._show_transfer(task, progress, "0 KB/s", "00:00:00" if complete else "N/A")
         if task in self.details_windows:
             self.details_windows[task].update_status(status)
@@ -294,9 +323,9 @@ class IDMMainWindow(QMainWindow):
                 self.download_manager.add_download(
                     info['url'], info['dest_folder'], info['file_name'],
                     info['segments'], info['schedule_time'], resolution=info['resolution'],
-                    on_created=self.add_task_to_table,
+                    on_created=self.add_task_to_table, expected_sha256=info["expected_sha256"],
                 )
-            except (OSError, sqlite3.Error) as exc:
+            except (OSError, sqlite3.Error, ValueError) as exc:
                 QMessageBox.critical(self, "Could not add download", str(exc))
 
     def open_details_window(self, task):
@@ -306,6 +335,8 @@ class IDMMainWindow(QMainWindow):
         row = self.task_row_map[task]
         details.update_progress(self._displayed_progress(row), self.table.item(row, 4).text(),
                                 self.table.item(row, 5).text())
+        if task.status == "Merging":
+            self.on_merge_progress(task, *task.merge_counts)
         details.show()
         details.raise_()
         details.activateWindow()

@@ -18,7 +18,7 @@ from download_history import DownloadHistory
 from main_window import IDMMainWindow
 
 
-def run_session(action, folder, url):
+def run_session(action, folder, url, expected=""):
     os.chdir(folder)
     app = QApplication([])
     window = IDMMainWindow(Path(folder, "downloads.sqlite3"))
@@ -36,13 +36,14 @@ def run_session(action, folder, url):
 
     if action in ("stop", "close-active"):
         task = manager.add_download(url, folder, "model.gguf", 1, None,
-                                    on_created=window.add_task_to_table)
+                                    on_created=window.add_task_to_table, expected_sha256=expected)
         until(lambda: task._segments and task._segments[0].downloaded >= 131072)
         if action == "stop":
             manager.stop_task(task)
             until(manager.workers_finished)
     elif action == "resume":
         task, = manager.get_all_tasks()
+        assert task.expected_sha256 == expected.strip().lower()
         assert window.table.item(0, 2).text() == "Stopped"
         assert 0 < window.table.cellWidget(0, 3).value() < 100
         window.table.selectRow(0)
@@ -118,9 +119,9 @@ class DownloadHistoryTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.url = f"http://127.0.0.1:{server.server_port}/model.gguf"
 
-    def session(self, action):
+    def session(self, action, digest=""):
         result = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--session",
-                                 action, str(self.folder), self.url], capture_output=True,
+                                 action, str(self.folder), self.url, digest], capture_output=True,
                                 text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -138,6 +139,29 @@ class DownloadHistoryTests(unittest.TestCase):
         self.assertEqual(self.ranges, [0, offset])
         self.session("delete")
         self.session("empty")
+        self.verify_output()
+
+    def test_expected_sha256_survives_restart(self):
+        digest = hashlib.sha256(self.data).hexdigest().upper()
+        self.session("stop", digest)
+        self.session("resume", digest)
+        self.verify_output()
+
+    def test_restore_old_history_without_hash(self):
+        import json
+        import sqlite3
+        self.session("stop")
+        db = sqlite3.connect(self.folder / "downloads.sqlite3")
+        try:
+            with db:
+                task_id, raw = db.execute("SELECT id, record FROM downloads").fetchone()
+                record = json.loads(raw)
+                del record["expected_sha256"]
+                db.execute("UPDATE downloads SET record=? WHERE id=?", (json.dumps(record), task_id))
+        finally:
+            db.close()
+        self.session("resume")
+        self.assertGreater(self.ranges[-1], 0)
         self.verify_output()
 
     def test_delete_stopped_removes_parts_and_history(self):
