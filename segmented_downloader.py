@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 import json
 import hashlib
-from size_display import format_bytes
+from disk_budget import DiskBudget
 from uuid import uuid4
 from file_metadata import inspect_response, suggested_name
 import shutil
@@ -42,6 +42,7 @@ class SegmentedDownloadTask(BaseDownloadTask):
         if not self.file_name:
             self.file_name = os.path.basename(urlsplit(self.url).path)
         self.task_id = uuid4().hex
+        self._budget = None
         self._segments = []
         self._run_lock = threading.Lock()
         self._attempt_stop = threading.Event()
@@ -99,7 +100,11 @@ class SegmentedDownloadTask(BaseDownloadTask):
             if self._attempt_stop.is_set(): return
             
             self._prepare_parts()
+            self._budget = DiskBudget(self.dest_folder)
             self._create_segments()
+            # A full-response part cannot be resumed, including one left by a range fallback.
+            Path(self._segment(0, None).temp_path).unlink(missing_ok=True)
+            self._reserve_download_space()
             self.update_status("Downloading")
             
             monitor_thread = threading.Thread(target=self._monitor_progress, args=(monitor_done,), daemon=True)
@@ -111,7 +116,10 @@ class SegmentedDownloadTask(BaseDownloadTask):
                 if self._attempt_stop.is_set():
                     return
                 self.logger.log("Server ignored the range request. Restarting as one full download.")
+                for seg in self._segments:
+                    Path(seg.temp_path).unlink(missing_ok=True)
                 self._segments = [self._segment(0, None)]
+                self._reserve_download_space()
                 self._download_parts()
 
             if self._attempt_stop.is_set():
@@ -134,6 +142,17 @@ class SegmentedDownloadTask(BaseDownloadTask):
 
         finally:
             monitor_done.set()
+            if self._budget is not None:
+                self._budget.release()
+
+    def _reserve_download_space(self):
+        if self._expected_size is None:
+            return
+        reusable = 0
+        for seg in self._segments:
+            seg.downloaded = seg.resume_offset()
+            reusable += seg.downloaded
+        self._budget.reserve(2 * self._expected_size - reusable, "Downloading and merging")
 
     def _download_parts(self):
         abort = threading.Event()
@@ -171,7 +190,7 @@ class SegmentedDownloadTask(BaseDownloadTask):
 
     def _segment(self, start, end):
         return Segment(self.url, self._part_dir, self.file_name, start, end,
-                       self.logger, self.settings, file_size=self._expected_size, etag=self._etag)
+                       self.logger, self.settings, file_size=self._expected_size, etag=self._etag, budget=self._budget)
 
     def _create_segments(self):
         count = min(self.num_segments, self.file_size) if self._etag else 0
@@ -215,10 +234,7 @@ class SegmentedDownloadTask(BaseDownloadTask):
         total = sum(seg.downloaded for seg in self._segments)
         self.merge_counts = (0, total)
         self.update_status("Merging")
-        available = shutil.disk_usage(self.dest_folder).free
-        if available < total:
-            raise OSError(f"Merging needs {format_bytes(total)} of free space in {self.dest_folder}. "
-                          f"Free another {format_bytes(total - available)}, then click Resume.")
+        self._budget.reserve(total, "Merging")
         digest = hashlib.sha256() if self.expected_sha256 else None
         copied = 0
         next_update = 0.0
@@ -237,7 +253,9 @@ class SegmentedDownloadTask(BaseDownloadTask):
                         while chunk := part.read(1024 * 1024):
                             if self._attempt_stop.is_set():
                                 return
+                            self._budget.before_write("Merging")
                             merged.write(chunk)
+                            self._budget.written(len(chunk))
                             if digest is not None:
                                 digest.update(chunk)
                             copied += len(chunk)

@@ -22,7 +22,7 @@ class Segment:
     MAX_ATTEMPTS = 10
 
     def __init__(self, url, dest_folder, file_name, start, end, logger, settings,
-                 file_size=None, etag=None):
+                 file_size=None, etag=None, budget=None):
         self.file_name = file_name
         self.url = url
         self.start = start
@@ -30,12 +30,20 @@ class Segment:
         self.logger = logger
         self.settings = settings
         self.etag = etag
+        self.budget = budget
         self.file_size = file_size
         self.ranged = end is not None
         self.downloaded = 0
         self.is_finished = False
         part_id = f"{start}-{end}" if self.ranged else "full"
         self.temp_path = os.path.join(dest_folder, f".{file_name}.part_{part_id}")
+
+    def resume_offset(self):
+        if self.ranged and os.path.isfile(self.temp_path):
+            size = os.path.getsize(self.temp_path)
+            if size <= self.end - self.start + 1:
+                return size
+        return 0
 
     def download(self, stop_event, pause_event, abort_event=None):
         def cancelled():
@@ -46,15 +54,11 @@ class Segment:
             for attempt in range(self.MAX_ATTEMPTS):
                 if cancelled():
                     return
-                offset = 0
-                if self.ranged and os.path.isfile(self.temp_path):
-                    offset = os.path.getsize(self.temp_path)
-                    if offset == expected:
-                        self.downloaded = offset
-                        self.is_finished = True
-                        return
-                    if offset > expected:
-                        offset = 0
+                offset = self.resume_offset()
+                if self.ranged and offset == expected:
+                    self.downloaded = offset
+                    self.is_finished = True
+                    return
 
                 headers = {"User-Agent": self.settings.user_agent, "Accept-Encoding": "identity"}
                 first = self.start + offset
@@ -91,6 +95,10 @@ class Segment:
                             limit = announced
                         self.downloaded = offset
                         with open(self.temp_path, "ab" if offset else "wb") as part:
+                            if self.budget and not self.ranged and limit is not None:
+                                # A GET can reveal a size that was absent from HEAD.
+                                # A retry of a full response starts after truncating its old part.
+                                self.budget.reserve(2 * limit, "Downloading and merging")
                             for chunk in response.iter_content(chunk_size=128 * 1024):
                                 while not pause_event.is_set() and not cancelled():
                                     time.sleep(0.1)
@@ -99,7 +107,15 @@ class Segment:
                                 if limit is not None and self.downloaded + len(chunk) > limit:
                                     part.truncate(offset)
                                     raise ValueError("Response exceeds the expected byte count")
+                                if self.budget:
+                                    if limit is None:
+                                        # Space for this write and the eventual copy of all bytes seen.
+                                        self.budget.reserve(self.downloaded + 2 * len(chunk), "Downloading and merging")
+                                    else:
+                                        self.budget.before_write("Downloading and merging")
                                 part.write(chunk)
+                                if self.budget:
+                                    self.budget.written(len(chunk))
                                 self.downloaded += len(chunk)
                         if limit is not None and self.downloaded != limit:
                             raise requests.ConnectionError("Transfer ended before the expected byte count")

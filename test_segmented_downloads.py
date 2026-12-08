@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from segmented_downloader import SegmentedDownloadTask
+from disk_budget import DiskBudget
 from segment import Segment
 
 
@@ -29,8 +30,8 @@ class SegmentedTests(unittest.TestCase):
                 self.send_response(200)
                 if case.etag:
                     self.send_header("ETag", case.etag)
-                if case.mode != "unknown":
-                    self.send_header("Content-Length", str(len(case.payload)))
+                if case.mode not in ("unknown", "chunked"):
+                    self.send_header("Content-Length", str(getattr(case, "announced_size", len(case.payload))))
                 self.end_headers()
 
             def do_GET(self):
@@ -57,7 +58,8 @@ class SegmentedTests(unittest.TestCase):
                     self.send_response(200)
                 if case.mode == "short":
                     body = body[:-1]
-                self.send_header("Content-Length", str(len(body)))
+                if case.mode != "chunked":
+                    self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -187,7 +189,7 @@ class SegmentedTests(unittest.TestCase):
     def test_space_shortfall_before_staging_then_retry(self):
         errors = []
         self.task.signals.error.connect(lambda _, message: errors.append(message))
-        with patch("segmented_downloader.shutil.disk_usage", return_value=SimpleNamespace(free=128)), \
+        with patch("disk_budget.shutil.disk_usage", side_effect=[SimpleNamespace(free=2048), SimpleNamespace(free=128)]), \
              patch("segmented_downloader.tempfile.NamedTemporaryFile") as staging:
             self.check_failure()
             staging.assert_not_called()
@@ -209,3 +211,56 @@ class SegmentedTests(unittest.TestCase):
         self.payload = b""
         self.task.expected_sha256 = hashlib.sha256(b"").hexdigest()
         self.check_success()
+
+    def test_huge_file_rejected_before_workers_start(self):
+        self.announced_size = round(342.83 * 1024 ** 3)
+        errors = []
+        self.task.signals.error.connect(lambda _, message: errors.append(message))
+        with patch("disk_budget.shutil.disk_usage", return_value=SimpleNamespace(free=400 * 1024 ** 3)):
+            self.check_failure()
+        self.assertNotIn("Downloading", self.states)
+        self.assertIn("685.66 GB", errors[-1])
+        self.assertEqual(self.requests, [])
+        self.assertFalse(list(self.task._part_dir.glob("*.part_*")))
+
+    def test_existing_valid_parts_count_towards_fit(self):
+        with patch("segmented_downloader.os.replace", side_effect=PermissionError("busy")):
+            self.check_failure()
+        partial = next(self.task._part_dir.glob("*.part_0-255"))
+        partial.write_bytes(self.payload[:128])
+        self.requests.clear()
+        # 128 missing transfer bytes plus 1024 merge bytes.
+        with patch("disk_budget.shutil.disk_usage", return_value=SimpleNamespace(free=1151)):
+            self.check_failure()
+        self.assertEqual(self.requests, [])
+        self.assertEqual(partial.read_bytes(), self.payload[:128])
+        with patch("disk_budget.shutil.disk_usage", return_value=SimpleNamespace(free=1152)):
+            self.check_success()
+        self.assertEqual(self.requests, ["bytes=128-255"])
+
+    def test_unknown_head_length_checked_before_first_write(self):
+        self.mode = "unknown"
+        with patch("disk_budget.shutil.disk_usage", return_value=SimpleNamespace(free=1024)):
+            self.check_failure()
+        self.assertEqual(self.requests, [None])
+        self.assertEqual(next(self.task._part_dir.glob("*.part_full")).stat().st_size, 0)
+
+    def test_stream_without_length_keeps_room_for_merge(self):
+        self.mode = "chunked"
+        self.payload *= 512
+        with patch("disk_budget.shutil.disk_usage", return_value=SimpleNamespace(free=256 * 1024)):
+            self.check_failure()
+        self.assertEqual(next(self.task._part_dir.glob("*.part_full")).stat().st_size, 128 * 1024)
+        self.assertFalse(self.path.exists())
+
+    def test_parallel_task_accounts_for_space_on_same_drive(self):
+        # A job in another folder needs another 1500 bytes on this drive.
+        other = DiskBudget(self.path.parent.parent)
+        with patch("disk_budget.shutil.disk_usage", return_value=SimpleNamespace(free=3500)):
+            try:
+                other.reserve(1500, "Downloading and merging")
+                self.check_failure()
+                self.assertEqual(self.requests, [])
+            finally:
+                other.release()
+            self.check_success()
