@@ -91,7 +91,8 @@ class TransferDisplayTests(unittest.TestCase):
         self.check_view(25, "0 KB/s", "N/A")
 
     def test_invalid_checksum_keeps_dialog_open(self):
-        dialog = AddUrlDialog(os.getcwd(), "https://example.invalid/file")
+        dialog = AddUrlDialog(os.getcwd(), lambda url: "file", "https://example.invalid/file")
+        dialog.checked(dialog.revision, "file", "")
         dialog.hash_edit.setText("not a checksum")
         with patch("main_window.QMessageBox.warning") as warning:
             dialog.accept()
@@ -101,3 +102,32 @@ class TransferDisplayTests(unittest.TestCase):
         dialog.accept()
         self.assertTrue(dialog.result())
         self.assertEqual(dialog.get_info()["expected_sha256"], "AB" * 32)
+
+    def test_options_follow_current_url_only(self):
+        dialog = AddUrlDialog(os.getcwd(), lambda url: "video")
+        self.assertTrue(dialog.video_options.isHidden())
+        dialog.url_edit.setText("https://youtu.be/example")
+        old = dialog.revision
+        dialog.accept()
+        from PyQt5.QtTest import QTest
+        for _ in range(100):
+            if dialog.kind:
+                break
+            QTest.qWait(10)
+        self.assertEqual(dialog.kind, "video")
+        self.assertFalse(dialog.video_options.isHidden())
+        self.assertTrue(dialog.file_options.isHidden())
+        dialog.resolution_combo.setCurrentText("720p")
+        self.assertEqual(dialog.get_info()["resolution"], "720p")
+        dialog.url_edit.setText("https://example.invalid/download")
+        dialog.checked(old, "video", "")
+        self.assertIsNone(dialog.kind)
+        dialog.checked(dialog.revision, "file", "")
+        self.assertTrue(dialog.video_options.isHidden())
+        self.assertFalse(dialog.file_options.isHidden())
+        self.assertEqual(dialog.get_info()["resolution"], "Best")
+        dialog.hash_edit.setText("AB" * 32)
+        dialog.url_edit.setText("https://example.invalid/audio")
+        dialog.checked(dialog.revision, "media", "")
+        self.assertTrue(dialog.video_options.isHidden())
+        self.assertEqual(dialog.get_info()["expected_sha256"], "")

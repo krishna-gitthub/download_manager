@@ -6,6 +6,8 @@ main_window.py – Main window for IDM Clone Professional Edition.
 import sys
 import datetime
 import sqlite3
+import threading
+from urllib.parse import urlsplit
 from download_history import DownloadHistory, history_path
 import re
 import os
@@ -16,7 +18,7 @@ from PyQt5.QtWidgets import (
     QPushButton, QFileDialog, QSpinBox, QDateTimeEdit, QHBoxLayout, QMessageBox,
     QComboBox
 )
-from PyQt5.QtCore import Qt, QTimer, QDateTime
+from PyQt5.QtCore import Qt, QTimer, QDateTime, QObject, pyqtSignal
 
 from download_manager import DownloadManager
 from segmented_downloader import normalize_sha256
@@ -27,10 +29,19 @@ from download_details_window import DownloadDetailsWindow
 # ==============================================================================
 # ADD URL DIALOG CLASS
 # ==============================================================================
+class LinkCheck(QObject):
+    finished = pyqtSignal(int, str, str)
+
+
 class AddUrlDialog(QDialog):
-    def __init__(self, default_folder, prefill_url=""):
+    def __init__(self, default_folder, classify_url, prefill_url=""):
         super().__init__()
         self.setWindowTitle("Add New Download")
+        self.classify_url = classify_url
+        self.link_check = LinkCheck()
+        self.link_check.finished.connect(self.checked)
+        self.revision = 0
+        self.kind = None
         self.default_folder = default_folder
         self.init_ui(prefill_url)
 
@@ -51,42 +62,94 @@ class AddUrlDialog(QDialog):
         layout.addWidget(QLabel("Custom File Name (optional):"))
         self.file_edit = QLineEdit()
         layout.addWidget(self.file_edit)
-        layout.addWidget(QLabel("Expected SHA-256 (optional, direct files):"))
+        self.file_options = QWidget()
+        file_layout = QVBoxLayout(self.file_options)
+        file_layout.setContentsMargins(0, 0, 0, 0)
+        file_layout.addWidget(QLabel("Expected SHA-256 (optional):"))
         self.hash_edit = QLineEdit()
         self.hash_edit.setPlaceholderText("Paste the publisher’s 64-character SHA-256")
-        layout.addWidget(self.hash_edit)
-        options_layout = QHBoxLayout()
-        seg_layout = QVBoxLayout()
-        seg_layout.addWidget(QLabel("Segments:"))
+        file_layout.addWidget(self.hash_edit)
+        file_layout.addWidget(QLabel("Segments:"))
         self.segments_spin = QSpinBox()
         self.segments_spin.setRange(1, 32)
         self.segments_spin.setValue(8)
-        seg_layout.addWidget(self.segments_spin)
-        options_layout.addLayout(seg_layout)
-        res_layout = QVBoxLayout()
-        res_layout.addWidget(QLabel("Resolution (Video):"))
+        file_layout.addWidget(self.segments_spin)
+        layout.addWidget(self.file_options)
+        self.video_options = QWidget()
+        video_layout = QVBoxLayout(self.video_options)
+        video_layout.setContentsMargins(0, 0, 0, 0)
+        video_layout.addWidget(QLabel("Maximum video resolution:"))
         self.resolution_combo = QComboBox()
         self.resolution_combo.addItems(["Best", "1080p", "720p", "480p", "360p"])
-        res_layout.addWidget(self.resolution_combo)
-        options_layout.addLayout(res_layout)
-        layout.addLayout(options_layout)
+        video_layout.addWidget(self.resolution_combo)
+        layout.addWidget(self.video_options)
         layout.addWidget(QLabel("Schedule Download (optional):"))
         self.schedule_edit = QDateTimeEdit(QDateTime.currentDateTime())
         self.schedule_edit.setCalendarPopup(True)
         layout.addWidget(self.schedule_edit)
         btn_layout = QHBoxLayout()
-        ok_btn = QPushButton("Start Download")
+        self.ok_btn = QPushButton()
         cancel_btn = QPushButton("Cancel")
-        ok_btn.clicked.connect(self.accept)
+        self.ok_btn.clicked.connect(self.accept)
         cancel_btn.clicked.connect(self.reject)
         btn_layout.addStretch()
-        btn_layout.addWidget(ok_btn)
+        btn_layout.addWidget(self.ok_btn)
         btn_layout.addWidget(cancel_btn)
         layout.addLayout(btn_layout)
+        self.url_edit.textChanged.connect(self.reset_options)
+        self.reset_options()
+
+    def reset_options(self):
+        self.revision += 1
+        self.kind = None
+        self.file_options.hide()
+        self.video_options.hide()
+        self.ok_btn.setText("Check link")
+        self.ok_btn.setEnabled(bool(self.url_edit.text().strip()))
+
+    def checked(self, revision, kind, error):
+        if revision != self.revision:
+            return
+        self.ok_btn.setEnabled(True)
+        if error:
+            self.ok_btn.setText("Check link")
+            QMessageBox.warning(self, "Could not check link", error)
+            return
+        self.kind = kind
+        self.file_options.setVisible(kind == "file")
+        self.video_options.setVisible(kind == "video")
+        self.ok_btn.setText("Start Download")
+
+    def done(self, result):
+        self.revision += 1
+        super().done(result)
 
     def accept(self):
         try:
-            normalize_sha256(self.hash_edit.text())
+            if self.kind is None:
+                if not self.ok_btn.isEnabled():
+                    return
+                url = self.url_edit.text().strip()
+                parsed = urlsplit(url)
+                if parsed.scheme not in ("http", "https", "ftp") or not parsed.hostname:
+                    QMessageBox.warning(self, "Invalid URL", "Enter a complete download URL.")
+                    return
+                self.ok_btn.setText("Checking link…")
+                self.ok_btn.setEnabled(False)
+                classify, signal, revision = self.classify_url, self.link_check, self.revision
+
+                def check():
+                    try:
+                        kind = classify(url)
+                    except Exception as exc:
+                        signal.finished.emit(revision, "", str(exc))
+                    else:
+                        signal.finished.emit(revision, kind, "")
+
+                threading.Thread(target=check, daemon=True).start()
+                return
+            if self.kind == "file":
+                normalize_sha256(self.hash_edit.text())
         except ValueError as exc:
             QMessageBox.warning(self, "Invalid SHA-256", str(exc))
             self.hash_edit.setFocus()
@@ -107,9 +170,10 @@ class AddUrlDialog(QDialog):
             "dest_folder": self.folder_edit.text().strip(),
             "file_name": self.file_edit.text().strip(),
             "segments": self.segments_spin.value(),
-            "expected_sha256": self.hash_edit.text().strip(),
+            "expected_sha256": self.hash_edit.text().strip() if self.kind == "file" else "",
+            "download_kind": self.kind,
             "schedule_time": schedule_dt,
-            "resolution": self.resolution_combo.currentText()
+            "resolution": self.resolution_combo.currentText() if self.kind == "video" else "Best"
         }
 
 # ==============================================================================
@@ -316,7 +380,7 @@ class IDMMainWindow(QMainWindow):
     def add_url_dialog(self, prefill_url=""):
         if not isinstance(prefill_url, str):
             prefill_url = ""
-        dialog = AddUrlDialog(self.settings.default_download_dir, prefill_url)
+        dialog = AddUrlDialog(self.settings.default_download_dir, self.download_manager.classify_url, prefill_url)
         if dialog.exec_() == QDialog.Accepted:
             info = dialog.get_info()
             try:
@@ -324,6 +388,7 @@ class IDMMainWindow(QMainWindow):
                     info['url'], info['dest_folder'], info['file_name'],
                     info['segments'], info['schedule_time'], resolution=info['resolution'],
                     on_created=self.add_task_to_table, expected_sha256=info["expected_sha256"],
+                    download_kind=info["download_kind"],
                 )
             except (OSError, sqlite3.Error, ValueError) as exc:
                 QMessageBox.critical(self, "Could not add download", str(exc))

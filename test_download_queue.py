@@ -128,3 +128,22 @@ class QueueTests(unittest.TestCase):
             release.set()
             self.manager.stop_all_tasks()
             wait_for(lambda: not self.manager._active)
+
+    def test_download_options_follow_metadata(self):
+        url = "https://example.invalid/download?id=123"
+        with patch("download_manager.inspect_response") as probe:
+            response = probe.return_value.__enter__.return_value
+            for mime, kind in (("application/octet-stream", "file"), ("video/mp4", "media"),
+                               ("audio/mpeg", "media")):
+                response.headers = {"Content-Type": mime}
+                self.assertEqual(self.manager.classify_url(url), kind)
+            response.headers = {"Content-Type": "application/vnd.apple.mpegurl"}
+            with patch("download_manager.yt_dlp.YoutubeDL", create=True) as ydl:
+                extract = ydl.return_value.__enter__.return_value.extract_info
+                extract.return_value = {"formats": [{"vcodec": "none"}]}
+                self.assertEqual(self.manager.classify_url(url), "media")
+                extract.return_value = {"formats": [{"height": 720}, {"height": 1080}]}
+                self.assertEqual(self.manager.classify_url(url), "video")
+            probe.reset_mock()
+            self.assertEqual(self.manager.classify_url("https://youtu.be/example"), "video")
+            probe.assert_not_called()

@@ -99,16 +99,17 @@ class DownloadManager:
         with self._lock:
             return not self._active
 
-    def _is_video_url(self, url):
+    def classify_url(self, url):
         parsed = urlsplit(url)
         host = (parsed.hostname or "").lower().rstrip(".")
         youtube_domains = ("youtube.com", "youtu.be", "youtube-nocookie.com")
         if any(host == domain or host.endswith("." + domain) for domain in youtube_domains):
-            return True
+            return "video"
 
         if is_library_page(url):
-            return False
+            return "file"
 
+        fallback = "file"
         headers = {"User-Agent": self.settings.user_agent, "Accept-Encoding": "identity"}
         try:
             with inspect_response(url, headers, for_routing=True) as response:
@@ -116,11 +117,13 @@ class DownloadManager:
                     disposition = response.headers.get("Content-Disposition", "")
                     mime = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
                     if disposition.partition(";")[0].strip().lower() == "attachment" or disposition_name(disposition):
-                        return False
-                    if mime.startswith(("video/", "audio/")) or "mpegurl" in mime or mime == "application/dash+xml":
-                        return True
-                    if mime and mime not in ("text/html", "application/xhtml+xml"):
-                        return False
+                        return "file"
+                    if "mpegurl" in mime or mime == "application/dash+xml":
+                        fallback = "media"
+                    elif mime.startswith(("video/", "audio/")):
+                        return "media"  # One encoded file, with no selectable resolution.
+                    elif mime and mime not in ("text/html", "application/xhtml+xml"):
+                        return "file"
         except requests.RequestException:
             pass
 
@@ -128,27 +131,28 @@ class DownloadManager:
         try:
             with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
                 info = ydl.extract_info(url, download=False, process=False)
-            if not info:
-                return False
-            if info.get("direct") and info.get("ext") in (None, "unknown_video"):
-                return False
-            return True
+            if not info or (info.get("direct") and info.get("ext") in (None, "unknown_video")):
+                return fallback
+            heights = {fmt["height"] for fmt in info.get("formats") or []
+                       if fmt.get("height") and fmt.get("vcodec") != "none"}
+            return "video" if len(heights) > 1 else "media"
         except Exception:
-            return False
+            return fallback
 
     def add_download(self, url, dest_folder, file_name, segments, schedule_time,
-                     resolution="Best", on_created=None, expected_sha256=""):
+                     resolution="Best", on_created=None, expected_sha256="", download_kind=None):
         dest_folder = os.path.abspath(dest_folder or self.settings.default_download_dir)
         os.makedirs(dest_folder, exist_ok=True)
         task_args = {
             "url": url, "dest_folder": dest_folder, "file_name": file_name,
             "schedule_time": schedule_time, "logger": self.logger, "settings": self.settings,
         }
-        if self._is_video_url(url):
+        kind = download_kind or self.classify_url(url)
+        if kind in ("video", "media"):
             if expected_sha256 and expected_sha256.strip():
                 raise ValueError("SHA-256 verification is available for direct file downloads only.")
             self.logger.log(f"Using Video Downloader for: {url}")
-            task = VideoDownloadTask(**task_args, resolution=resolution)
+            task = VideoDownloadTask(**task_args, resolution=resolution if kind == "video" else "Best")
             task.task_id = uuid4().hex
         else:
             self.logger.log(f"Using Segmented Downloader for: {url}")
