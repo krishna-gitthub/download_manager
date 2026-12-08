@@ -137,8 +137,7 @@ class SegmentedDownloadTask(BaseDownloadTask):
             if not self._attempt_stop.is_set():
                 message = f"Download failed: {exc}"
                 self.logger.error(message)
-                self.update_status("Error")
-                self.signals.error.emit(self, message)
+                self.fail(message)
 
         finally:
             monitor_done.set()

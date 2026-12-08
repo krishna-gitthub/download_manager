@@ -2,6 +2,7 @@
 base_task.py - Defines the abstract base class for all download tasks.
 """
 import datetime
+import re
 import threading
 from abc import ABC, abstractmethod
 from task_signals import TaskSignals
@@ -21,6 +22,7 @@ class BaseDownloadTask(ABC):
         self.file_size = 0
         self.size_is_estimate = False
         self.final_filepath = ""
+        self.error_message = ""
         
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
@@ -28,8 +30,18 @@ class BaseDownloadTask(ABC):
 
     def update_status(self, new_status):
         if self.status != new_status:
+            if new_status != "Error":
+                self.error_message = ""
             self.status = new_status
             self.signals.status_changed.emit(self, self.status)
+
+    def fail(self, reason):
+        message = re.sub(r"\x1b\[[0-9;]*m", "", str(reason)).strip()
+        if "HTTP Error 429" in message:
+            message = "The site is rate-limiting downloads. Retry later.\n\n" + message
+        self.error_message = message
+        self.update_status("Error")
+        self.signals.error.emit(self, message)
 
     @abstractmethod
     def start(self):

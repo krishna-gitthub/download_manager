@@ -91,13 +91,11 @@ class VideoDownloadTask(BaseDownloadTask):
         except yt_dlp.utils.DownloadError as e:
             if not self._stop_event.is_set():
                 self.logger.error(f"yt-dlp error: {e}")
-                self.update_status("Error")
-                self.signals.error.emit(self, str(e))
+                self.fail(str(e))
         except Exception as e:
             if not self._stop_event.is_set():
                 self.logger.error(f"An unexpected error occurred: {e}")
-                self.update_status("Error")
-                self.signals.error.emit(self, str(e))
+                self.fail(str(e))
 
     def set_selected_streams(self, info):
         formats = info.get('requested_formats') or [info]

@@ -11,7 +11,7 @@ A multi-threaded download manager aimed at providing IDM-like speeds and reliabi
 * **🎥 Universal Video Support:** Automatically detects video URLs (YouTube, Instagram, TikTok, etc.) and downloads them using `yt-dlp` integration.
 * **⏯️ Resume Capability:** Smartly resumes interrupted downloads by verifying existing file segments.
 * **🛡️ Network Resilience:** Includes auto-retry logic with exponential backoff and smart buffering to handle unstable connections.
-* **📋 Clipboard Monitor:** Auto-detects URLs copied to the clipboard.
+* **📋 Clipboard Monitor:** Enable **File → Prompt for copied links** to show an **Add copied link** button when you copy a URL. Your clipboard keeps its contents.
 
 ## 🛠️ Installation & Setup
 
@@ -44,7 +44,7 @@ Run the main application:
 python main.py
 ```
 
-1.  Click **"Add URL"** or copy a link to your clipboard.
+1.  Click **Add URL**, or use **Add copied link** if clipboard prompts are enabled.
 2.  Select the destination folder and number of segments.
 3.  Click **"Start Download"**.
 

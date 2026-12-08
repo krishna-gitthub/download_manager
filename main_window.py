@@ -9,7 +9,7 @@ import sqlite3
 import threading
 from urllib.parse import urlsplit
 from download_history import DownloadHistory, history_path
-import re
+import subprocess
 import os
 from size_display import format_bytes
 from PyQt5.QtWidgets import (
@@ -18,7 +18,8 @@ from PyQt5.QtWidgets import (
     QPushButton, QFileDialog, QSpinBox, QDateTimeEdit, QHBoxLayout, QMessageBox,
     QComboBox
 )
-from PyQt5.QtCore import Qt, QTimer, QDateTime, QObject, pyqtSignal
+from PyQt5.QtGui import QDesktopServices
+from PyQt5.QtCore import QUrl, Qt, QTimer, QDateTime, QObject, pyqtSignal
 
 from download_manager import DownloadManager
 from segmented_downloader import normalize_sha256
@@ -214,6 +215,8 @@ class IDMMainWindow(QMainWindow):
         self.table.verticalHeader().setVisible(False)
         self.table.setColumnWidth(0, 250)
         self.table.setColumnWidth(3, 120)
+        self.table.setColumnWidth(2, 190)
+        self.table.itemSelectionChanged.connect(self.update_file_actions)
         self.table.cellDoubleClicked.connect(self.on_table_double_click)
         self.layout.addWidget(self.table)
 
@@ -228,6 +231,14 @@ class IDMMainWindow(QMainWindow):
             "Delete": (tasks_menu, self.delete_selected), "Set Default Download Directory": (file_menu, self.set_default_dir),
             "Exit": (file_menu, self.close), "About IDM Clone...": (help_menu, self.about_dialog),
         }
+        self.open_action = file_menu.addAction("Open file", self.open_selected_file)
+        self.folder_action = file_menu.addAction("Show in folder", self.show_selected_in_folder)
+        self.open_action.setEnabled(False)
+        self.folder_action.setEnabled(False)
+        clipboard_action = file_menu.addAction("Prompt for copied links")
+        clipboard_action.setCheckable(True)
+        clipboard_action.setChecked(self.settings.prompt_for_copied_links)
+        clipboard_action.toggled.connect(self.set_clipboard_prompt)
         for text, (menu, slot) in actions.items():
             action = QAction(text, self)
             action.triggered.connect(slot)
@@ -246,10 +257,21 @@ class IDMMainWindow(QMainWindow):
             action.triggered.connect(slot)
             toolbar.addAction(action)
 
+        toolbar.addSeparator()
+        toolbar.addAction(self.open_action)
+        toolbar.addAction(self.folder_action)
+
     def setup_timers(self):
+        self.copied_link = ""
+        self.add_copied_btn = QPushButton("Add copied link")
+        self.statusBar().addPermanentWidget(self.add_copied_btn)
+        self.add_copied_btn.hide()
+        self.add_copied_btn.clicked.connect(self.add_copied_link)
         self.clipboard_timer = QTimer(self)
         self.clipboard_timer.timeout.connect(self.check_clipboard)
-        self.clipboard_timer.start(2000)
+        self.clipboard_timer.setInterval(2000)
+        if self.settings.prompt_for_copied_links:
+            self.clipboard_timer.start()
         self.schedule_timer = QTimer(self)
         self.schedule_timer.timeout.connect(self.download_manager.check_scheduled_downloads)
         self.schedule_timer.start(5000)
@@ -277,6 +299,7 @@ class IDMMainWindow(QMainWindow):
         name_item.setData(Qt.UserRole, task)
         self.table.setItem(row, 0, name_item)
         self.table.setItem(row, 2, QTableWidgetItem(task.status))
+        self.show_status_text(task)
         progress_bar = QProgressBar()
         progress = getattr(task, "saved_progress", 0)
         progress_bar.setRange(0, 0 if progress < 0 else 100)
@@ -328,12 +351,26 @@ class IDMMainWindow(QMainWindow):
         bar = self.table.cellWidget(row, 3)
         return -1 if bar.maximum() == 0 else bar.value()
 
+    def show_status_text(self, task):
+        item = self.table.item(self.task_row_map[task], 2)
+        reason = task.error_message if task.status == "Error" else ""
+        item.setText(f"Error — {' '.join(reason.split())}" if reason else task.status)
+        item.setToolTip(reason)
+        row = item.row()
+        default_height = self.table.verticalHeader().defaultSectionSize()
+        if reason:
+            self.table.resizeRowToContents(row)
+            self.table.setRowHeight(row, min(self.table.rowHeight(row), default_height * 3))
+        else:
+            self.table.setRowHeight(row, default_height)
+
     def on_task_status_changed(self, task, status):
         if task not in self.task_row_map or status != task.status:
             return
         row = self.task_row_map[task]
         previous = self.table.item(row, 2).text()
-        self.table.item(row, 2).setText(status)
+        self.show_status_text(task)
+        self.update_file_actions()
         if status == "Merging":
             self.on_merge_progress(task, *task.merge_counts)
         elif status != "Downloading":
@@ -364,18 +401,59 @@ class IDMMainWindow(QMainWindow):
     def on_task_error(self, task, error_message):
         if self._closing or task not in self.task_row_map:
             return
-        message = re.sub(r"\x1b\[[0-9;]*m", "", error_message)
-        if "HTTP Error 429" in message:
-            message = "The site is rate-limiting downloads. Pause requests and retry later.\n\n" + message
-        self.on_task_status_changed(task, "Error")
-        QMessageBox.critical(self, "Download Error", f"{task.file_name or task.url}\n\n{message}")
+        if task.status == "Error" and error_message == task.error_message:
+            self.on_task_status_changed(task, "Error")
+            QMessageBox.critical(self, "Download Error", f"{task.file_name or task.url}\n\n{error_message}")
+
+    def completed_selection(self):
+        if len(self.table.selectionModel().selectedRows()) == 1:
+            task = self.get_selected_task()
+            if task and task.status == "Completed" and task.final_filepath:
+                return task
+        return None
+
+    def update_file_actions(self):
+        enabled = self.completed_selection() is not None
+        self.open_action.setEnabled(enabled)
+        self.folder_action.setEnabled(enabled)
+
+    def open_selected_file(self):
+        self.open_output(False)
+
+    def show_selected_in_folder(self):
+        self.open_output(True)
+
+    def open_output(self, reveal):
+        task = self.completed_selection()
+        if task is None:
+            return
+        path = os.path.abspath(task.final_filepath)
+        folder = os.path.dirname(path)
+        try:
+            if reveal and not os.path.isdir(folder):
+                raise OSError(f"The download folder could not be found.\n{folder}")
+            if not reveal and not os.path.isfile(path):
+                raise OSError(f"The downloaded file could not be found.\n{path}")
+            if reveal and os.path.isfile(path):
+                if sys.platform == "win32":
+                    subprocess.Popen(["explorer.exe", "/select,", os.path.normpath(path)])
+                    return
+                if sys.platform == "darwin":
+                    subprocess.Popen(["open", "-R", path])
+                    return
+            target = folder if reveal else path
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(target)):
+                raise OSError(f"Could not open {target}")
+        except OSError as exc:
+            QMessageBox.warning(self, "Download location", str(exc))
 
     def get_selected_task(self):
         selected_rows = self.table.selectionModel().selectedRows()
         if not selected_rows:
             return None
         first_row = selected_rows[0].row()
-        return self.table.item(first_row, 0).data(Qt.UserRole)
+        item = self.table.item(first_row, 0)
+        return item.data(Qt.UserRole) if item is not None else None
 
     def add_url_dialog(self, prefill_url=""):
         if not isinstance(prefill_url, str):
@@ -450,18 +528,42 @@ class IDMMainWindow(QMainWindow):
             self.settings.default_download_dir = folder
             self.settings.save()
 
+    def set_clipboard_prompt(self, enabled):
+        self.settings.prompt_for_copied_links = enabled
+        self.settings.save()
+        self.copied_link = ""
+        self.add_copied_btn.hide()
+        if enabled:
+            self.clipboard_timer.start()
+            self.check_clipboard()
+        else:
+            self.clipboard_timer.stop()
+
     def check_clipboard(self):
-        clipboard = QApplication.clipboard()
-        text = clipboard.text().strip()
-        pattern = re.compile(r'^(https?|ftp)://', re.IGNORECASE)
-        if text and pattern.match(text) and text != getattr(self, '_last_clipboard_url', ''):
-            self._last_clipboard_url = text
-            reply = QMessageBox.question(self, "Download URL Detected",
-                                         f"Detected URL in clipboard:\n{text}\nDo you want to download it?",
-                                         QMessageBox.Yes | QMessageBox.No)
-            if reply == QMessageBox.Yes:
-                self.add_url_dialog(prefill_url=text)
-                clipboard.clear()
+        if not self.settings.prompt_for_copied_links:
+            return
+        text = QApplication.clipboard().text().strip()
+        try:
+            parsed = urlsplit(text)
+            valid = parsed.scheme in ("http", "https", "ftp") and parsed.hostname and not any(c.isspace() for c in text)
+        except ValueError:
+            valid = False
+        link = text if valid else ""
+        if link != self.copied_link:
+            self.copied_link = link
+            self.add_copied_btn.setVisible(bool(link))
+            self.add_copied_btn.setToolTip(link)
+            if link:
+                self.add_copied_btn.setText(f"Add copied link ({parsed.hostname})")
+
+    def add_copied_link(self):
+        offered = self.copied_link
+        self.check_clipboard()
+        if self.copied_link != offered:
+            return
+        if self.settings.prompt_for_copied_links and self.copied_link:
+            self.add_copied_btn.hide()
+            self.add_url_dialog(prefill_url=self.copied_link)
 
     def about_dialog(self):
         QMessageBox.information(self, "About IDM Clone",
@@ -488,7 +590,8 @@ class IDMMainWindow(QMainWindow):
             self._closing = False
             self.download_manager.end_shutdown()
             self.setEnabled(True)
-            self.clipboard_timer.start()
+            if self.settings.prompt_for_copied_links:
+                self.clipboard_timer.start()
             self.schedule_timer.start()
             self.history_timer.start()
             QMessageBox.warning(self, "History could not be saved", self.statusBar().currentMessage())

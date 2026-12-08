@@ -50,6 +50,7 @@ class DownloadManager:
             task.size_is_estimate = record["estimated"]
             task.final_filepath = record["output"]
             task.saved_progress = record["progress"]
+            task.error_message = record.get("error_message", "")
             if isinstance(task, VideoDownloadTask):
                 task.downloaded_bytes = record["received"]
             status = record["status"]
@@ -75,7 +76,7 @@ class DownloadManager:
                 requested=task._requested_name, name=task.file_name, added=task.date_added.isoformat(),
                 schedule=task.schedule_time.isoformat() if task.schedule_time else None,
                 segments=None if video else task.num_segments, resolution=task.resolution if video else None,
-                status=task.status, size=task.file_size, estimated=task.size_is_estimate,
+                status=task.status, error_message=task.error_message, size=task.file_size, estimated=task.size_is_estimate,
                 progress=progress, output=task.final_filepath,
                 expected_sha256=None if video else task.expected_sha256,
                 received=task.downloaded_bytes if video else None,
@@ -210,8 +211,7 @@ class DownloadManager:
                 task.start()
         except Exception as exc:
             if not task._stop_event.is_set():
-                task.update_status("Error")
-                task.signals.error.emit(task, str(exc))
+                task.fail(str(exc))
         finally:
             with self._lock:
                 self._active.remove(task)

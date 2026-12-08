@@ -12,6 +12,7 @@ class SettingsManager:
         self.default_download_dir = os.path.join(os.path.expanduser("~"), "Downloads")
         self.user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
         self.max_concurrent_downloads = 4
+        self.prompt_for_copied_links = False
         
         self.load()
 
@@ -24,6 +25,7 @@ class SettingsManager:
             with open(self.settings_file, "r") as f:
                 settings_data = json.load(f)
                 self.default_download_dir = settings_data.get("default_download_dir", self.default_download_dir)
+                self.prompt_for_copied_links = settings_data.get("prompt_for_copied_links") is True
                 self.user_agent = settings_data.get("user_agent", self.user_agent)
                 self.max_concurrent_downloads = settings_data.get("max_concurrent_downloads", self.max_concurrent_downloads)
         except (IOError, json.JSONDecodeError) as e:
@@ -33,6 +35,7 @@ class SettingsManager:
         settings_data = {
             "default_download_dir": self.default_download_dir,
             "user_agent": self.user_agent,
+            "prompt_for_copied_links": self.prompt_for_copied_links,
             "max_concurrent_downloads": self.max_concurrent_downloads
         }
         try:
