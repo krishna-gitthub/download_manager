@@ -17,11 +17,12 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QTableWidget, QTableWidgetItem, QProgressBar,
     QVBoxLayout, QWidget, QAction, QToolBar, QMenu, QDialog, QLabel, QLineEdit,
     QPushButton, QFileDialog, QSpinBox, QDateTimeEdit, QHBoxLayout, QMessageBox,
-    QComboBox, QToolTip
+    QComboBox, QToolTip, QSystemTrayIcon, QStyle
 )
 from PyQt5.QtGui import QDesktopServices
-from PyQt5.QtCore import QUrl, Qt, QTimer, QDateTime, QObject, pyqtSignal, QEvent
+from PyQt5.QtCore import QUrl, Qt, QTimer, QDateTime, QObject, pyqtSignal, QEvent, QProcess
 
+from power_actions import POWER_ACTIONS, PowerCountdown, power_command
 from download_manager import DownloadManager
 from segmented_downloader import normalize_sha256, is_library_page
 from link_preview import LinkPreview
@@ -282,6 +283,13 @@ class IDMMainWindow(QMainWindow):
             self.history.close()
             raise
         self._closing = False
+        self.power_countdown = None
+        self.power_process = QProcess(self)
+        self.power_process.setProcessChannelMode(QProcess.MergedChannels)
+        self.power_process.finished.connect(self.power_request_finished)
+        self.power_process.errorOccurred.connect(self.power_request_error)
+        self.tray_tasks = set()
+        self.in_tray = False
         self.details_windows = {}
         self.task_row_map = {}
         self.init_ui()
@@ -325,6 +333,20 @@ class IDMMainWindow(QMainWindow):
         self.folder_action = file_menu.addAction("Show in folder", self.show_selected_in_folder)
         self.open_action.setEnabled(False)
         self.folder_action.setEnabled(False)
+        self.tray = QSystemTrayIcon(self.style().standardIcon(QStyle.SP_ArrowDown), self)
+        self.tray.setToolTip("Download Manager")
+        tray_menu = QMenu(self)
+        tray_menu.addAction("Show Download Manager", self.restore_from_tray)
+        tray_menu.addAction("Exit", self.exit_from_tray)
+        self.tray.setContextMenu(tray_menu)
+        self.tray.activated.connect(self.tray_activated)
+        tray_available = QSystemTrayIcon.isSystemTrayAvailable()
+        file_menu.addAction("Minimize to tray", self.minimize_to_tray).setEnabled(tray_available)
+        auto_tray = file_menu.addAction("Send to tray when minimized")
+        auto_tray.setEnabled(tray_available)
+        auto_tray.setCheckable(True)
+        auto_tray.setChecked(self.settings.minimize_to_tray)
+        auto_tray.toggled.connect(self.set_auto_tray)
         clipboard_action = file_menu.addAction("Prompt for copied links")
         clipboard_action.setCheckable(True)
         clipboard_action.setChecked(self.settings.prompt_for_copied_links)
@@ -333,6 +355,51 @@ class IDMMainWindow(QMainWindow):
             action = QAction(text, self)
             action.triggered.connect(slot)
             menu.addAction(action)
+
+    def set_auto_tray(self, enabled):
+        self.settings.minimize_to_tray = enabled
+        self.settings.save()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if (event.type() == QEvent.WindowStateChange and self.isMinimized()
+                and self.settings.minimize_to_tray):
+            QTimer.singleShot(0, self.tray_if_minimized)
+
+    def tray_if_minimized(self):
+        if self.isMinimized():
+            self.minimize_to_tray()
+
+    def minimize_to_tray(self):
+        if self.in_tray or self._closing or not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        self.tray.show()
+        self.in_tray = True
+        self.tray_tasks = {task for task, details in self.details_windows.items() if details.isVisible()}
+        for task in self.tray_tasks:
+            self.details_windows[task].hide()
+        self.hide()
+
+    def tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self.restore_from_tray()
+
+    def restore_from_tray(self):
+        if self._closing:
+            return
+        self.in_tray = False
+        self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        for task in self.tray_tasks:
+            self.details_windows[task].show()
+        self.tray_tasks.clear()
+        self.tray.hide()
+
+    def exit_from_tray(self):
+        self.restore_from_tray()
+        self.close()
 
     def create_toolbar(self):
         toolbar = QToolBar("Main Toolbar")
@@ -496,9 +563,59 @@ class IDMMainWindow(QMainWindow):
         action = task.completion_action
         task.completion_action = "none"  # Consume the action before opening any nested dialogs.
         if action == "close" and task in self.details_windows:
+            self.tray_tasks.discard(task)
             self.details_windows[task].close()
         elif action in ("folder", "open") and task.final_filepath:
             self.open_output(task, action == "folder")
+        elif action in POWER_ACTIONS:
+            if self.power_countdown is not None:
+                dialog = self.power_countdown
+                dialog.notice.setText(f"{task.file_name or task.url} also finished. "
+                                      f"Its {POWER_ACTIONS[action].lower()} action was skipped "
+                                      "because this countdown was already running.")
+                dialog.notice.show()
+                dialog.raise_()
+                return
+            dialog = PowerCountdown(task, action)
+            self.power_countdown = dialog
+            dialog.expired.connect(self.run_power_action)
+            dialog.finished.connect(self.clear_power_countdown)
+            dialog.show()
+            dialog.raise_()
+            dialog.activateWindow()
+            QApplication.alert(dialog)
+
+    def clear_power_countdown(self):
+        dialog = self.power_countdown
+        self.power_countdown = None
+        if dialog is not None:
+            dialog.deleteLater()
+
+    def run_power_action(self, task, action):
+        if self._closing or task not in self.task_row_map or task.status != "Completed":
+            return
+        if not self.save_history():
+            QMessageBox.warning(self, "Power action cancelled", self.statusBar().currentMessage())
+            return
+        try:
+            program, *args = power_command(action)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Power action unavailable", str(exc))
+            return
+        if self.power_process.state() != QProcess.NotRunning:
+            QMessageBox.warning(self, "Power action skipped", "Another power request is still running.")
+            return
+        self.power_process.start(program, args)
+
+    def power_request_error(self, error):
+        if error == QProcess.FailedToStart:
+            QMessageBox.warning(self, "Power action failed", self.power_process.errorString())
+
+    def power_request_finished(self, code, status):
+        output = bytes(self.power_process.readAllStandardOutput()).decode(errors="replace").strip()
+        if code or status != QProcess.NormalExit:
+            QMessageBox.warning(self, "Power action failed",
+                                output or "The operating system declined the power request.")
 
     def on_task_error(self, task, error_message):
         if self._closing or task not in self.task_row_map:
@@ -679,6 +796,9 @@ class IDMMainWindow(QMainWindow):
         except (OSError, sqlite3.Error, ValueError) as exc:
             QMessageBox.critical(self, "Could not remove download", str(exc))
             return
+        if self.power_countdown is not None and self.power_countdown.task is task:
+            self.power_countdown.reject()
+        self.tray_tasks.discard(task)
         row = self.task_row_map.pop(task)
         details = self.details_windows.pop(task, None)
         if details is not None:
@@ -742,6 +862,8 @@ class IDMMainWindow(QMainWindow):
             return
         if not self._closing:
             self._closing = True
+            if self.power_countdown is not None:
+                self.power_countdown.reject()
             self.clipboard_timer.stop()
             self.schedule_timer.stop()
             self.history_timer.stop()
@@ -763,6 +885,7 @@ class IDMMainWindow(QMainWindow):
             self.history_timer.start()
             QMessageBox.warning(self, "History could not be saved", self.statusBar().currentMessage())
             return
+        self.tray.hide()
         self.history.close()
         event.accept()
 

@@ -6,6 +6,7 @@ import time
 class SpeedLimiter:
     def __init__(self):
         self.kib_per_second = 0
+        self.configured_kib = 1024
         self._changed = threading.Condition()
         self._updated = time.monotonic()
         self._credit = 0.0
@@ -13,6 +14,8 @@ class SpeedLimiter:
     def set_limit(self, kib_per_second):
         with self._changed:
             self.kib_per_second = max(0, int(kib_per_second))
+            if self.kib_per_second:
+                self.configured_kib = self.kib_per_second
             self._credit = 0.0
             self._updated = time.monotonic()
             self._changed.notify_all()

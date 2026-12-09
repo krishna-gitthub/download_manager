@@ -49,9 +49,11 @@ python main.py
 3.  For videos with multiple resolutions, choose an available maximum resolution or leave **Best** selected. Click **Start Download**. ChatGPT Library links provide **Open in browser**.
 
 4. Each new download opens a separate details window. **Download Status** shows transfer bytes, rate, ETA, overall progress, and individual segments or media streams. Close the window to keep the download running in the queue, or double-click its row to reopen it.
-5. Use **Speed Limiter** to set a per-download maximum in KiB/s. All file segments and native media reads share the limit. External media downloaders manage their own transfer rate. **Upon Completion** can open the file, show it in its folder, or close the window after a successful download.
-6. Right-click a download row for file, clipboard, and transfer actions. Hover over the row to see its URL and download location.
-7. Choose **Delete…** to remove the entry from the list or permanently delete the completed file shown in the dialog. Removing an entry clears its temporary segments and keeps its finished file.
+5. In **Speed Limiter**, enter a rate in KiB/s and check **Apply speed limit**. Uncheck it to return to unlimited speed and keep your chosen rate. All file segments and native media reads share the limit. External media downloaders manage their own transfer rate.
+6. In **Upon Completion**, choose a file action or select **Sleep**, **Shut down**, or **Hibernate** where supported. Set the warning countdown in seconds (default 10). On successful completion a separate window counts down and offers **Cancel**, including while the app is in the tray. If another download requests a power action during the countdown, the warning identifies the skipped request.
+7. Choose **Minimize to tray** from the transfer window or the main **File** menu. The tray icon restores the manager and the transfer windows that were visible. Enable **File → Send to tray when minimized** to use the tray for the main window’s minimize button.
+8. Right-click a download row for file, clipboard, and transfer actions. Hover over the row to see its URL and download location.
+9. Choose **Delete…** to remove the entry from the list or permanently delete the completed file shown in the dialog. Removing an entry clears its temporary segments and keeps its finished file.
 
 ## 🏗️ Technical Architecture
 

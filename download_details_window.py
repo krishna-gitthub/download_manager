@@ -6,10 +6,11 @@ when a download starts or is resumed.
 from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QTabWidget, QWidget, QLabel, QProgressBar,
     QPushButton, QHBoxLayout, QSpinBox, QTableWidget, QTableWidgetItem, QHeaderView,
-    QAbstractItemView, QGridLayout, QFormLayout, QComboBox
+    QAbstractItemView, QGridLayout, QFormLayout, QComboBox, QCheckBox, QSystemTrayIcon
 )
 from PyQt5.QtCore import Qt, QTimer
 import os
+from power_actions import POWER_ACTIONS, power_command
 from size_display import format_bytes
 
 class DownloadDetailsWindow(QDialog):
@@ -45,6 +46,10 @@ class DownloadDetailsWindow(QDialog):
 
         btn_layout.addWidget(self.pause_resume_btn)
         btn_layout.addWidget(self.stop_btn)
+        if self.parent() and QSystemTrayIcon.isSystemTrayAvailable():
+            tray_btn = QPushButton("Minimize to tray")
+            tray_btn.clicked.connect(self.parent().minimize_to_tray)
+            btn_layout.addWidget(tray_btn)
         btn_layout.addWidget(self.close_btn)
         main_layout.addLayout(btn_layout)
 
@@ -87,13 +92,16 @@ class DownloadDetailsWindow(QDialog):
     def init_options_tabs(self):
         speed_tab = QWidget()
         form = QFormLayout(speed_tab)
+        self.apply_limit = QCheckBox("Apply speed limit")
+        self.apply_limit.setChecked(bool(self.task.speed_limiter.kib_per_second))
+        form.addRow(self.apply_limit)
         self.limit = QSpinBox()
-        self.limit.setRange(0, 1048576)
-        self.limit.setSpecialValueText("Unlimited")
+        self.limit.setRange(1, 1048576)
         self.limit.setSuffix(" KiB/s")
         self.limit.setKeyboardTracking(False)
-        self.limit.setValue(self.task.speed_limiter.kib_per_second)
-        self.limit.valueChanged.connect(self.task.speed_limiter.set_limit)
+        self.limit.setValue(self.task.speed_limiter.configured_kib)
+        self.limit.valueChanged.connect(self.apply_speed_setting)
+        self.apply_limit.toggled.connect(self.apply_speed_setting)
         form.addRow("Maximum download rate", self.limit)
         note = QLabel("The limit is shared by all parts of this download. "
                       "Changes apply during transfer. External media downloaders such as FFmpeg "
@@ -108,13 +116,41 @@ class DownloadDetailsWindow(QDialog):
         for text, value in (("Do nothing", "none"), ("Open downloaded file", "open"),
                             ("Show in folder", "folder"), ("Close this window", "close")):
             self.after_download.addItem(text, value)
+        for key, label in POWER_ACTIONS.items():
+            try:
+                power_command(key)
+            except ValueError:
+                continue
+            self.after_download.addItem(label, key)
         self.after_download.setCurrentIndex(max(0, self.after_download.findData(self.task.completion_action)))
         self.after_download.currentIndexChanged.connect(self.set_completion_action)
         form.addRow("After successful completion", self.after_download)
+        self.delay = QSpinBox()
+        self.delay.setRange(1, 86400)
+        self.delay.setSuffix(" seconds")
+        self.delay.setValue(self.task.completion_delay)
+        self.delay.valueChanged.connect(self.set_delay)
+        form.addRow("Warning countdown", self.delay)
+        self.delay_label = form.labelForField(self.delay)
+        self.show_delay_option()
         self.tab_widget.addTab(actions_tab, "Upon Completion")
+
+    def set_delay(self, seconds):
+        self.task.completion_delay = seconds
+
+    def show_delay_option(self):
+        power = self.after_download.currentData() in POWER_ACTIONS
+        self.delay.setVisible(power)
+        self.delay_label.setVisible(power)
+
+    def apply_speed_setting(self):
+        limiter = self.task.speed_limiter
+        limiter.configured_kib = self.limit.value()
+        limiter.set_limit(self.limit.value() if self.apply_limit.isChecked() else 0)
 
     def set_completion_action(self):
         self.task.completion_action = self.after_download.currentData()
+        self.show_delay_option()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -167,6 +203,8 @@ class DownloadDetailsWindow(QDialog):
 
     def update_status(self, status):
         """Public method to update the status from the main window."""
+        self.apply_limit.setEnabled(status != "Completed")
+        self.delay.setEnabled(status != "Completed")
         self.limit.setEnabled(status != "Completed")
         self.after_download.setEnabled(status != "Completed")
         if self.isVisible():

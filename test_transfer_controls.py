@@ -11,8 +11,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PyQt5.QtWidgets import QApplication, QDialog
+from PyQt5.QtCore import Qt
+from PyQt5.QtTest import QTest
+from PyQt5.QtWidgets import QApplication, QDialog, QSystemTrayIcon, QPushButton
 
+from power_actions import power_command
 from main_window import IDMMainWindow
 from speed_limiter import SpeedLimiter
 from video_downloader import VideoDownloadTask, MediaResponse
@@ -57,6 +60,8 @@ class TransferWindowTests(unittest.TestCase):
         self.assertEqual([details.tab_widget.tabText(i) for i in range(3)],
                          ["Download Status", "Speed Limiter", "Upon Completion"])
         details.limit.setValue(64)
+        self.assertEqual(first.speed_limiter.kib_per_second, 0)
+        details.apply_limit.click()
         details.after_download.setCurrentIndex(details.after_download.findData("folder"))
         self.assertEqual(second.speed_limiter.kib_per_second, 0)
         self.assertEqual(second.completion_action, "none")
@@ -107,6 +112,135 @@ class TransferWindowTests(unittest.TestCase):
         task.update_status("Completed")
         task.signals.finished.emit(task)
         self.assertFalse(details.isVisible())
+
+
+    def test_checkbox_retains_rate_while_unlimited_and_after_restart(self):
+        task = self.add("rate.bin")
+        details = self.window.details_windows[task]
+        details.limit.setValue(256)
+        self.assertEqual(task.speed_limiter.kib_per_second, 0)
+        details.apply_limit.click()
+        self.assertEqual(task.speed_limiter.kib_per_second, 256)
+        details.limit.setValue(128)
+        self.assertEqual(task.speed_limiter.kib_per_second, 128)
+        details.apply_limit.click()
+        self.assertEqual(task.speed_limiter.kib_per_second, 0)
+        self.window.close()
+        restored = self.new_window()
+        task = restored.download_manager.tasks[0]
+        restored.open_details_window(task)
+        details = restored.details_windows[task]
+        self.assertEqual(details.limit.value(), 128)
+        self.assertFalse(details.apply_limit.isChecked())
+        details.apply_limit.click()
+        self.assertEqual(task.speed_limiter.kib_per_second, 128)
+
+    def test_power_countdown_is_cancellable_and_never_replayed(self):
+        task = self.add("cancel.bin")
+        details = self.window.details_windows[task]
+        details.after_download.setCurrentIndex(details.after_download.findData("shutdown"))
+        self.assertFalse(details.delay.isHidden())
+        details.delay.setValue(60)
+        with patch.object(self.window.power_process, "start") as launch:
+            task.update_status("Completed")
+            task.signals.finished.emit(task)
+            dialog = self.window.power_countdown
+            self.assertTrue(dialog.isVisible())
+            self.assertIn("1 minute", dialog.warning.text())
+            QTest.keyClick(dialog, Qt.Key_Escape)
+            self.assertIsNone(self.window.power_countdown)
+            self.assertFalse(dialog.timer.isActive())
+            task.signals.finished.emit(task)
+            self.assertIsNone(self.window.power_countdown)
+            launch.assert_not_called()
+            task.completion_action = "shutdown"
+            self.window.close()
+            restored = self.new_window()
+            self.assertIsNone(restored.power_countdown)
+
+    def test_success_in_tray_warns_then_dispatches_once(self):
+        task = self.add("background.bin")
+        details = self.window.details_windows[task]
+        details.after_download.setCurrentIndex(details.after_download.findData("sleep"))
+        details.delay.setValue(1)
+        with patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True), \
+                patch.object(self.window.power_process, "start") as launch:
+            self.window.minimize_to_tray()
+            self.assertFalse(details.isVisible())
+            self.assertTrue(self.window.in_tray)
+            task.update_status("Completed")
+            task.signals.finished.emit(task)
+            self.assertTrue(self.window.power_countdown.isVisible())
+            launch.assert_not_called()
+            QTest.qWait(1500)
+            command = power_command("sleep")
+            launch.assert_called_once_with(command[0], command[1:])
+            self.assertIsNone(self.window.power_countdown)
+            self.window.tray_activated(QSystemTrayIcon.Trigger)
+            self.assertTrue(self.window.isVisible())
+            self.assertTrue(details.isVisible())
+
+    def test_close_cancels_countdown_and_overlapping_actions_keep_first_timer(self):
+        first, second = self.add("one"), self.add("two")
+        with patch.object(self.window.power_process, "start") as launch:
+            for task, action in ((first, "sleep"), (second, "shutdown")):
+                task.completion_action = action
+                task.update_status("Completed")
+                task.signals.finished.emit(task)
+            self.assertIs(self.window.power_countdown.task, first)
+            self.assertIn("skipped", self.window.power_countdown.notice.text())
+            self.window.close()
+            self.assertIsNone(self.window.power_countdown)
+            launch.assert_not_called()
+
+    def test_tray_from_transfer_window_restores_only_previously_visible_windows(self):
+        with patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True):
+            first, second = self.add("display.bin"), self.add("hidden.bin")
+            visible = self.window.details_windows[first]
+            hidden = self.window.details_windows[second]
+            hidden.close()
+            tray_button = next(b for b in visible.findChildren(QPushButton) if b.text() == "Minimize to tray")
+            tray_button.click()
+            self.assertTrue(self.window.in_tray)
+            self.assertFalse(visible.isVisible())
+            self.assertEqual(first.status, "Scheduled")
+            self.window.restore_from_tray()
+            self.assertTrue(visible.isVisible())
+            self.assertFalse(hidden.isVisible())
+
+    def test_countdown_delay_persists_and_is_only_shown_for_power_actions(self):
+        task = self.add("delay.bin")
+        details = self.window.details_windows[task]
+        self.assertTrue(details.delay.isHidden())
+        details.after_download.setCurrentIndex(details.after_download.findData("shutdown"))
+        details.delay.setValue(90)
+        self.window.close()
+        restored = self.new_window()
+        task = restored.download_manager.tasks[0]
+        restored.open_details_window(task)
+        details = restored.details_windows[task]
+        self.assertEqual(details.after_download.currentData(), "shutdown")
+        self.assertEqual(details.delay.value(), 90)
+        self.assertFalse(details.delay.isHidden())
+        details.after_download.setCurrentIndex(0)
+        self.assertTrue(details.delay.isHidden())
+
+    def test_minimize_preference_uses_tray_and_survives_restart(self):
+        with patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True):
+            self.window.set_auto_tray(True)
+            self.window.show()
+            self.window.showMinimized()
+            QTest.qWait(50)
+            self.assertTrue(self.window.in_tray)
+            self.window.exit_from_tray()
+            restored = self.new_window()
+            self.assertTrue(restored.settings.minimize_to_tray)
+
+    def test_windows_power_command_mapping(self):
+        with patch("power_actions.sys.platform", "win32"):
+            self.assertEqual(power_command("hibernate"), ["shutdown.exe", "/h"])
+            self.assertEqual(power_command("shutdown"), ["shutdown.exe", "/s", "/t", "0"])
+            self.assertIn("PowerState]::Suspend", power_command("sleep")[-1])
 
 
 class LimiterTests(unittest.TestCase):

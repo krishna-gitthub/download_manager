@@ -19,6 +19,7 @@ class BaseDownloadTask(ABC):
         
         self.speed_limiter = SpeedLimiter()
         self.completion_action = "none"
+        self.completion_delay = 10
         self.saved_received = None
         self.signals = TaskSignals()
         self.date_added = datetime.datetime.now()
