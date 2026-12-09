@@ -22,7 +22,7 @@ class Segment:
     MAX_ATTEMPTS = 10
 
     def __init__(self, url, dest_folder, file_name, start, end, logger, settings,
-                 file_size=None, etag=None, budget=None):
+                 file_size=None, etag=None, budget=None, limiter=None):
         self.file_name = file_name
         self.url = url
         self.start = start
@@ -31,6 +31,7 @@ class Segment:
         self.settings = settings
         self.etag = etag
         self.budget = budget
+        self.limiter = limiter
         self.file_size = file_size
         self.ranged = end is not None
         self.downloaded = 0
@@ -94,12 +95,14 @@ class Segment:
                                 raise ValueError("Response length differs from the requested size")
                             limit = announced
                         self.downloaded = offset
+                        self.file_size = limit if not self.ranged else self.file_size
                         with open(self.temp_path, "ab" if offset else "wb") as part:
                             if self.budget and not self.ranged and limit is not None:
                                 # A GET can reveal a size that was absent from HEAD.
                                 # A retry of a full response starts after truncating its old part.
                                 self.budget.reserve(limit, "Downloading")
-                            for chunk in response.iter_content(chunk_size=128 * 1024):
+                            read_size = self.limiter.block_size(128 * 1024) if self.limiter else 128 * 1024
+                            for chunk in response.iter_content(chunk_size=read_size):
                                 while not pause_event.is_set() and not cancelled():
                                     time.sleep(0.1)
                                 if cancelled():
@@ -107,16 +110,23 @@ class Segment:
                                 if limit is not None and self.downloaded + len(chunk) > limit:
                                     part.truncate(offset)
                                     raise ValueError("Response exceeds the expected byte count")
-                                if self.budget:
-                                    if limit is None:
-                                        # Full responses become the final file by rename.
-                                        self.budget.reserve(len(chunk), "Downloading")
-                                    else:
-                                        self.budget.before_write("Downloading")
-                                part.write(chunk)
-                                if self.budget:
-                                    self.budget.written(len(chunk))
-                                self.downloaded += len(chunk)
+                                pos = 0
+                                while pos < len(chunk):
+                                    size = len(chunk) - pos
+                                    if self.limiter:
+                                        size = self.limiter.block_size(size)
+                                        if not self.limiter.consume(size, cancelled):
+                                            return
+                                    if self.budget:
+                                        if limit is None:
+                                            self.budget.reserve(size, "Downloading")
+                                        else:
+                                            self.budget.before_write("Downloading")
+                                    part.write(memoryview(chunk)[pos:pos + size])
+                                    if self.budget:
+                                        self.budget.written(size)
+                                    pos += size
+                                    self.downloaded += size
                         if limit is not None and self.downloaded != limit:
                             raise requests.ConnectionError("Transfer ended before the expected byte count")
                     self.is_finished = True

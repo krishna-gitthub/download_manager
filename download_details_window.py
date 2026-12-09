@@ -5,8 +5,10 @@ when a download starts or is resumed.
 
 from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QTabWidget, QWidget, QLabel, QProgressBar,
-    QPushButton, QHBoxLayout, QSpinBox
+    QPushButton, QHBoxLayout, QSpinBox, QTableWidget, QTableWidgetItem, QHeaderView,
+    QAbstractItemView, QGridLayout, QFormLayout, QComboBox
 )
+from PyQt5.QtCore import Qt, QTimer
 import os
 from size_display import format_bytes
 
@@ -18,7 +20,7 @@ class DownloadDetailsWindow(QDialog):
         self.logger = logger
         
         self.setWindowTitle(f"Details - {os.path.basename(self.task.file_name)}")
-        self.resize(500, 300)
+        self.resize(610, 470)
         self.init_ui()
         self.update_all_fields()
 
@@ -31,6 +33,9 @@ class DownloadDetailsWindow(QDialog):
         self.status_tab = QWidget()
         self.tab_widget.addTab(self.status_tab, "Download Status")
         self.init_status_tab()
+        self.init_options_tabs()
+        self.refresh_timer = QTimer(self, interval=350)
+        self.refresh_timer.timeout.connect(self.refresh_parts)
 
         # Bottom Buttons
         btn_layout = QHBoxLayout()
@@ -57,12 +62,103 @@ class DownloadDetailsWindow(QDialog):
         self.eta_label = QLabel()
         self.progress_bar = QProgressBar()
         
+        self.filename_label = QLabel()
+        self.filename_label.setTextFormat(Qt.PlainText)
+        self.filename_label.setWordWrap(True)
+        self.filename_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.filename_label)
         layout.addWidget(self.status_label)
-        layout.addWidget(self.size_label)
-        layout.addWidget(self.downloaded_label)
-        layout.addWidget(self.speed_label)
-        layout.addWidget(self.eta_label)
         layout.addWidget(self.progress_bar)
+        stats = QGridLayout()
+        stats.addWidget(self.downloaded_label, 0, 0)
+        stats.addWidget(self.size_label, 0, 1)
+        stats.addWidget(self.speed_label, 1, 0)
+        stats.addWidget(self.eta_label, 1, 1)
+        layout.addLayout(stats)
+        self.parts = QTableWidget(0, 4)
+        self.parts.setHorizontalHeaderLabels(["Part", "Downloaded", "Total", "Progress"])
+        self.parts.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.parts.verticalHeader().hide()
+        self.parts.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.parts_note = QLabel()
+        layout.addWidget(self.parts_note)
+        layout.addWidget(self.parts)
+
+    def init_options_tabs(self):
+        speed_tab = QWidget()
+        form = QFormLayout(speed_tab)
+        self.limit = QSpinBox()
+        self.limit.setRange(0, 1048576)
+        self.limit.setSpecialValueText("Unlimited")
+        self.limit.setSuffix(" KiB/s")
+        self.limit.setKeyboardTracking(False)
+        self.limit.setValue(self.task.speed_limiter.kib_per_second)
+        self.limit.valueChanged.connect(self.task.speed_limiter.set_limit)
+        form.addRow("Maximum download rate", self.limit)
+        note = QLabel("The limit is shared by all parts of this download. "
+                      "Changes apply during transfer. External media downloaders such as FFmpeg "
+                      "manage their own network reads.")
+        note.setWordWrap(True)
+        form.addRow(note)
+        self.tab_widget.addTab(speed_tab, "Speed Limiter")
+
+        actions_tab = QWidget()
+        form = QFormLayout(actions_tab)
+        self.after_download = QComboBox()
+        for text, value in (("Do nothing", "none"), ("Open downloaded file", "open"),
+                            ("Show in folder", "folder"), ("Close this window", "close")):
+            self.after_download.addItem(text, value)
+        self.after_download.setCurrentIndex(max(0, self.after_download.findData(self.task.completion_action)))
+        self.after_download.currentIndexChanged.connect(self.set_completion_action)
+        form.addRow("After successful completion", self.after_download)
+        self.tab_widget.addTab(actions_tab, "Upon Completion")
+
+    def set_completion_action(self):
+        self.task.completion_action = self.after_download.currentData()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refresh_parts()
+        if self.task.status in ("Initializing", "Downloading", "Merging", "Verifying"):
+            self.refresh_timer.start()
+
+    def hideEvent(self, event):
+        self.refresh_timer.stop()
+        super().hideEvent(event)
+
+    def refresh_parts(self):
+        rows = self.task.transfer_parts()
+        self.parts.setVisible(bool(rows))
+        self.parts_note.setVisible(not rows)
+        self.parts_note.setText("No part details recorded." if self.task.status in ("Completed", "Stopped", "Error")
+                                else "Waiting for transfer details…")
+        self.parts.setRowCount(len(rows))
+        for row, (name, received, total, finished) in enumerate(rows):
+            for col, text in enumerate((name, format_bytes(received), format_bytes(total))):
+                item = self.parts.item(row, col)
+                if item is None:
+                    self.parts.setItem(row, col, QTableWidgetItem(text))
+                elif item.text() != text:
+                    item.setText(text)
+            bar = self.parts.cellWidget(row, 3)
+            if bar is None:
+                bar = QProgressBar()
+                self.parts.setCellWidget(row, 3, bar)
+            bar.setRange(0, 100 if total or finished else 0)
+            if finished:
+                bar.setValue(100)
+            elif total:
+                bar.setValue(min(100, received * 100 // total))
+        if self.task.status == "Merging":
+            self.show_merge_bytes(*self.task.merge_counts)
+        else:
+            self.show_downloaded_bytes()
+
+    def show_downloaded_bytes(self):
+        count = self.task.downloaded_bytes
+        if count is None and self.task.status in ("Initializing", "Queued", "Scheduled"):
+            count = 0
+        self.downloaded_label.setText(f"<b>Downloaded:</b> {format_bytes(count)}")
 
     def update_all_fields(self):
         self.update_status(self.task.status)
@@ -71,6 +167,14 @@ class DownloadDetailsWindow(QDialog):
 
     def update_status(self, status):
         """Public method to update the status from the main window."""
+        self.limit.setEnabled(status != "Completed")
+        self.after_download.setEnabled(status != "Completed")
+        if self.isVisible():
+            if status in ("Initializing", "Downloading", "Merging", "Verifying"):
+                self.refresh_timer.start()
+            else:
+                self.refresh_timer.stop()
+            self.refresh_parts()
         text = status
         if status == "Completed" and getattr(self.task, "expected_sha256", ""):
             text = "Completed (SHA-256 verified)"
@@ -87,8 +191,9 @@ class DownloadDetailsWindow(QDialog):
 
     def update_file_info(self, file_name, file_size, estimated=False):
         """Public method to update file info."""
-        self.setWindowTitle(f"Details - {os.path.basename(file_name)}")
-        self.size_label.setText(f"<b>File Size:</b> {format_bytes(file_size, estimated)}")
+        self.filename_label.setText(file_name or self.task.url)
+        self.setWindowTitle(f"Download — {file_name or self.task.url}")
+        self.size_label.setText(f"<b>Total size:</b> {format_bytes(file_size, estimated)}")
 
     def update_progress(self, progress, speed_text, eta_str):
         """Public method to update progress from the main window."""
@@ -98,13 +203,11 @@ class DownloadDetailsWindow(QDialog):
         self.speed_label.setText(f"<b>Speed:</b> {speed_text}")
         self.eta_label.setText(f"<b>Time Left:</b> {eta_str}")
         
-        downloaded_bytes = getattr(self.task, "downloaded_bytes", None)
-        if downloaded_bytes is None and self.task.file_size and progress >= 0:
-            downloaded_bytes = self.task.file_size * progress / 100
-        self.downloaded_label.setText(f"<b>Downloaded:</b> {format_bytes(downloaded_bytes)}")
+        self.show_downloaded_bytes()
 
     def show_merge_bytes(self, copied, total):
-        self.downloaded_label.setText(f"<b>Merged:</b> {format_bytes(copied)} of {format_bytes(total)}")
+        self.downloaded_label.setText(f"<b>Downloaded:</b> {format_bytes(total)}<br>"
+                                      f"<b>Merged:</b> {format_bytes(copied)} of {format_bytes(total)}")
 
     def toggle_pause_resume(self):
         if self.task.status == "Downloading":

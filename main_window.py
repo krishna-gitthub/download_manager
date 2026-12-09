@@ -405,6 +405,7 @@ class IDMMainWindow(QMainWindow):
         task.signals.progress.connect(self.on_task_progress)
         task.signals.status_changed.connect(self.on_task_status_changed)
         task.signals.finished.connect(self.on_task_finished)
+        task.signals.finished.connect(self.apply_completion_action)
         task.signals.error.connect(self.on_task_error)
         task.signals.file_info.connect(self.on_task_file_info)
         # A fast worker may already have published its metadata.
@@ -489,6 +490,16 @@ class IDMMainWindow(QMainWindow):
                 task.file_size = os.path.getsize(final_path)
                 self.on_task_file_info(task, os.path.basename(final_path), task.file_size)
 
+    def apply_completion_action(self, task):
+        if self._closing or task not in self.task_row_map or task.status != "Completed":
+            return
+        action = task.completion_action
+        task.completion_action = "none"  # Consume the action before opening any nested dialogs.
+        if action == "close" and task in self.details_windows:
+            self.details_windows[task].close()
+        elif action in ("folder", "open") and task.final_filepath:
+            self.open_output(task, action == "folder")
+
     def on_task_error(self, task, error_message):
         if self._closing or task not in self.task_row_map:
             return
@@ -556,11 +567,15 @@ class IDMMainWindow(QMainWindow):
                 self.download_manager.add_download(
                     info['url'], info['dest_folder'], info['file_name'],
                     info['segments'], info['schedule_time'], resolution=info['resolution'],
-                    on_created=self.add_task_to_table, expected_sha256=info["expected_sha256"],
+                    on_created=self.show_new_download, expected_sha256=info["expected_sha256"],
                     download_kind=info["download_kind"],
                 )
             except (OSError, sqlite3.Error, ValueError) as exc:
                 QMessageBox.critical(self, "Could not add download", str(exc))
+
+    def show_new_download(self, task):
+        self.add_task_to_table(task)
+        self.open_details_window(task)
 
     def open_details_window(self, task):
         if task not in self.details_windows:

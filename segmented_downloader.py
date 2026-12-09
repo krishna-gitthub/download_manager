@@ -197,7 +197,8 @@ class SegmentedDownloadTask(BaseDownloadTask):
 
     def _segment(self, start, end):
         return Segment(self.url, self._part_dir, self.file_name, start, end,
-                       self.logger, self.settings, file_size=self._expected_size, etag=self._etag, budget=self._budget)
+                       self.logger, self.settings, file_size=self._expected_size, etag=self._etag,
+                       budget=self._budget, limiter=self.speed_limiter)
 
     def _create_segments(self):
         count = min(self.num_segments, self.file_size) if self._etag and not self._ranges_disabled else 0
@@ -211,21 +212,37 @@ class SegmentedDownloadTask(BaseDownloadTask):
             end = self.file_size - 1 if index == count - 1 else start + part_size - 1
             self._segments.append(self._segment(start, end))
 
+    def transfer_parts(self):
+        return [(f"Segment {i}", s.downloaded, s.end - s.start + 1 if s.ranged else s.file_size, s.is_finished)
+                for i, s in enumerate(self._segments, 1)]
+
+    @property
+    def downloaded_bytes(self):
+        if self.status == "Completed":
+            return self.file_size
+        if self._segments:
+            return sum(s.downloaded for s in self._segments)
+        return self.saved_received
+
     def _monitor_progress(self, done):
-        last_total = 0
-        last_time = time.time()
+        last_total = self.downloaded_bytes or 0
+        last_time = time.monotonic()
         
         while not done.is_set() and not self._attempt_stop.is_set():
             if self.status == "Downloading" and self._pause_event.is_set():
-                current_total = sum(s.downloaded for s in self._segments)
+                segments = self._segments
+                if not self.file_size and len(segments) == 1 and segments[0].file_size:
+                    self.file_size = segments[0].file_size
+                    self.signals.file_info.emit(self, self.file_name, self.file_size, False)
+                current_total = sum(s.downloaded for s in segments)
                 
-                now = time.time()
+                now = time.monotonic()
                 elapsed = now - last_time
                 if elapsed > 0:
-                    speed = (current_total - last_total) / elapsed
+                    speed = max(0, current_total - last_total) / elapsed
                     speed_kbs = speed / 1024.0
                     
-                    progress = int(current_total / self.file_size * 100) if self.file_size > 0 else 0
+                    progress = int(current_total / self.file_size * 100) if self.file_size > 0 else -1
                     
                     remaining_bytes = self.file_size - current_total
                     eta_str = time.strftime("%H:%M:%S", time.gmtime(remaining_bytes / speed)) if speed > 0 and self.file_size and remaining_bytes >= 0 else "N/A"

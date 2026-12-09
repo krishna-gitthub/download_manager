@@ -2,6 +2,7 @@
 import hashlib
 import re
 import tempfile
+import time
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -82,6 +83,18 @@ class SegmentedTests(unittest.TestCase):
         self.task.start()
         self.assertEqual(self.task.status, "Completed")
         self.assertEqual(Path(self.task.final_filepath).read_bytes(), self.payload)
+
+    def test_rate_limit_is_shared_across_all_four_ranges(self):
+        self.payload *= 96
+        self.task.speed_limiter.set_limit(96)
+        start = time.monotonic()
+        self.check_success()
+        elapsed = time.monotonic() - start
+        self.assertGreaterEqual(elapsed, .73)  # Allow the limiter's quarter-second burst.
+        self.assertEqual(len(self.requests), 4)
+        for _, received, size, finished in self.task.transfer_parts():
+            self.assertTrue(finished)
+            self.assertEqual(received, size)
 
     def check_failure(self):
         self.task.start()

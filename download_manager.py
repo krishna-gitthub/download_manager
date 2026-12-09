@@ -47,6 +47,9 @@ class DownloadManager:
             task.size_is_estimate = record["estimated"]
             task.final_filepath = record["output"]
             task.saved_progress = record["progress"]
+            task.saved_received = record.get("received")
+            task.speed_limiter.set_limit(record.get("limit_kib", 0))
+            task.completion_action = record.get("completion_action", "none")
             task.error_message = record.get("error_message", "")
             if isinstance(task, VideoDownloadTask):
                 task.downloaded_bytes = record["received"]
@@ -78,7 +81,8 @@ class DownloadManager:
                 status=task.status, error_message=task.error_message, size=task.file_size, estimated=task.size_is_estimate,
                 progress=progress, output=task.final_filepath,
                 expected_sha256=None if video else task.expected_sha256,
-                received=task.downloaded_bytes if video else None,
+                received=task.downloaded_bytes, limit_kib=task.speed_limiter.kib_per_second,
+                completion_action=task.completion_action,
             )))
         self.history.save(records)
 

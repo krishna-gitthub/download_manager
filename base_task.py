@@ -5,6 +5,7 @@ import datetime
 import re
 import threading
 from abc import ABC, abstractmethod
+from speed_limiter import SpeedLimiter
 from task_signals import TaskSignals
 
 class BaseDownloadTask(ABC):
@@ -16,6 +17,9 @@ class BaseDownloadTask(ABC):
         self.logger = logger
         self.settings = settings
         
+        self.speed_limiter = SpeedLimiter()
+        self.completion_action = "none"
+        self.saved_received = None
         self.signals = TaskSignals()
         self.date_added = datetime.datetime.now()
         self.status = "Queued"

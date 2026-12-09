@@ -7,6 +7,7 @@ import os
 import time
 import threading
 import yt_dlp
+from yt_dlp.networking.common import Response
 from yt_dlp.postprocessor.common import PostProcessor
 from base_task import BaseDownloadTask
 
@@ -17,6 +18,35 @@ def video_format(resolution):
     return f"bestvideo[height<={height}]+bestaudio/best[height<={height}]"
 
 
+class MediaResponse(Response):
+    """Pace native media reads, including reads by parallel fragment workers."""
+    def __init__(self, response, task):
+        super().__init__(response, response.url, response.headers, response.status,
+                         response.reason, response.extensions)
+        self.task = task
+
+    def read(self, amt=None):
+        limiter = self.task.speed_limiter
+        if amt is None or amt < 0:
+            chunks = []
+            while chunk := self.read(64 * 1024):
+                chunks.append(chunk)
+            return b"".join(chunks)
+        data = self.fp.read(limiter.block_size(amt))
+        if not limiter.consume(len(data), self.task._stop_event.is_set):
+            raise yt_dlp.utils.DownloadCancelled("Download stopped by user.")
+        return data
+
+
+class TransferYoutubeDL(yt_dlp.YoutubeDL):
+    def urlopen(self, request):
+        response = super().urlopen(request)
+        if (getattr(self, "media_task", None) is not None and isinstance(response, Response)
+                and response.url.startswith(("http://", "https://"))):
+            return MediaResponse(response, self.media_task)
+        return response
+
+
 class SelectedStreamsPP(PostProcessor):
     """Capture the formats selected for this output before the individual transfers."""
 
@@ -25,6 +55,7 @@ class SelectedStreamsPP(PostProcessor):
         self.task = task
 
     def run(self, info):
+        self._downloader.media_task = self.task
         self.task.set_selected_streams(info)
         return [], info
 
@@ -36,6 +67,7 @@ class VideoDownloadTask(BaseDownloadTask):
         self._requested_name = file_name
         self.file_size = None
         self.downloaded_bytes = 0
+        self._finished_streams = set()
         self._stream_sizes = {}
         self._received = {}
 
@@ -66,6 +98,7 @@ class VideoDownloadTask(BaseDownloadTask):
             'noplaylist': True,
             'logger': self.logger,
             'http_headers': {'User-Agent': self.settings.user_agent},
+            'hls_prefer_native': True,
             'concurrent_fragment_downloads': 4,
             'retries': 10,
             'fragment_retries': 10,
@@ -77,7 +110,7 @@ class VideoDownloadTask(BaseDownloadTask):
         }
 
         try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            with TransferYoutubeDL(ydl_opts) as ydl:
                 ydl.add_post_processor(SelectedStreamsPP(ydl, self), when="before_dl")
                 ydl.download([self.url])
 
@@ -95,6 +128,7 @@ class VideoDownloadTask(BaseDownloadTask):
                 self.fail(str(e))
 
     def set_selected_streams(self, info):
+        self._finished_streams.clear()
         formats = info.get('requested_formats') or [info]
         self._stream_sizes = {
             fmt.get('format_id'): fmt.get('filesize') or fmt.get('filesize_approx')
@@ -105,6 +139,10 @@ class VideoDownloadTask(BaseDownloadTask):
         self.final_filepath = ""
         self.file_name = self._requested_name or info.get('title') or info.get('id') or ""
         self._publish_total(force=True)
+
+    def transfer_parts(self):
+        return [(f"Stream {stream or '1'}", self._received.get(stream, 0), size, stream in self._finished_streams)
+                for stream, size in self._stream_sizes.copy().items()]
 
     def _publish_total(self, force=False):
         sizes = self._stream_sizes.values()
@@ -137,6 +175,7 @@ class VideoDownloadTask(BaseDownloadTask):
         total = event.get('total_bytes')
         received = event.get('downloaded_bytes')
         if event['status'] == 'finished':
+            self._finished_streams.add(stream)
             total = total or received
             received = received or total
         if stream in self._stream_sizes and total:
