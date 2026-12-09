@@ -9,6 +9,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtWidgets import QApplication
 
+from link_preview import LinkPreview
 from main_window import IDMMainWindow, AddUrlDialog
 from segmented_downloader import SegmentedDownloadTask
 
@@ -162,8 +163,8 @@ class TransferDisplayTests(unittest.TestCase):
         self.check_view(25, "0 KB/s", "N/A")
 
     def test_invalid_checksum_keeps_dialog_open(self):
-        dialog = AddUrlDialog(os.getcwd(), lambda url: "file", "https://example.invalid/file")
-        dialog.checked(dialog.revision, "file", "")
+        dialog = AddUrlDialog(os.getcwd(), lambda url: LinkPreview("file"), "https://example.invalid/file")
+        dialog.checked(dialog.revision, LinkPreview("file", "model.gguf", 2048), "")
         dialog.hash_edit.setText("not a checksum")
         with patch("main_window.QMessageBox.warning") as warning:
             dialog.accept()
@@ -175,11 +176,10 @@ class TransferDisplayTests(unittest.TestCase):
         self.assertEqual(dialog.get_info()["expected_sha256"], "AB" * 32)
 
     def test_options_follow_current_url_only(self):
-        dialog = AddUrlDialog(os.getcwd(), lambda url: "video")
+        dialog = AddUrlDialog(os.getcwd(), lambda url: LinkPreview("video", "Example title", 2048, {1440: 2048, 720: 1024}))
         self.assertTrue(dialog.video_options.isHidden())
         dialog.url_edit.setText("https://youtu.be/example")
         old = dialog.revision
-        dialog.accept()
         from PyQt5.QtTest import QTest
         for _ in range(100):
             if dialog.kind:
@@ -188,17 +188,30 @@ class TransferDisplayTests(unittest.TestCase):
         self.assertEqual(dialog.kind, "video")
         self.assertFalse(dialog.video_options.isHidden())
         self.assertTrue(dialog.file_options.isHidden())
+        self.assertEqual([dialog.resolution_combo.itemText(i) for i in range(3)], ["Best", "1440p", "720p"])
         dialog.resolution_combo.setCurrentText("720p")
+        self.assertIn("Example title", dialog.preview_label.text())
+        self.assertIn("1.00 KB", dialog.preview_label.text())
         self.assertEqual(dialog.get_info()["resolution"], "720p")
         dialog.url_edit.setText("https://example.invalid/download")
-        dialog.checked(old, "video", "")
+        dialog.checked(old, LinkPreview("video"), "")
         self.assertIsNone(dialog.kind)
-        dialog.checked(dialog.revision, "file", "")
+        dialog.checked(dialog.revision, LinkPreview("file", "model.gguf", 2048), "")
         self.assertTrue(dialog.video_options.isHidden())
         self.assertFalse(dialog.file_options.isHidden())
         self.assertEqual(dialog.get_info()["resolution"], "Best")
         dialog.hash_edit.setText("AB" * 32)
         dialog.url_edit.setText("https://example.invalid/audio")
-        dialog.checked(dialog.revision, "media", "")
+        dialog.checked(dialog.revision, LinkPreview("media"), "")
         self.assertTrue(dialog.video_options.isHidden())
         self.assertEqual(dialog.get_info()["expected_sha256"], "")
+
+
+    def test_library_opens_browser_without_queuing(self):
+        url = "https://chatgpt.com/library?file_id=test"
+        dialog = AddUrlDialog(os.getcwd(), lambda _: self.fail("unexpected network check"), url)
+        self.assertEqual(dialog.ok_btn.text(), "Open in browser")
+        with patch("main_window.QDesktopServices.openUrl", return_value=True) as launch:
+            dialog.ok_btn.click()
+        self.assertEqual(launch.call_args.args[0].toString(), url)
+        self.assertEqual(dialog.result(), dialog.Rejected)

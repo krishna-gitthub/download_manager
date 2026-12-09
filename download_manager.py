@@ -6,11 +6,8 @@ import os
 from uuid import uuid4
 import threading
 import datetime
-from urllib.parse import urlsplit
+from link_preview import inspect_link, is_youtube
 
-import requests
-import yt_dlp
-from file_metadata import disposition_name, inspect_response
 from logger import Logger
 from settings import SettingsManager
 from segmented_downloader import SegmentedDownloadTask, is_library_page
@@ -100,45 +97,15 @@ class DownloadManager:
         with self._lock:
             return not self._active
 
+    def preview_url(self, url):
+        return inspect_link(url, self.settings.user_agent)
+
     def classify_url(self, url):
-        parsed = urlsplit(url)
-        host = (parsed.hostname or "").lower().rstrip(".")
-        youtube_domains = ("youtube.com", "youtu.be", "youtube-nocookie.com")
-        if any(host == domain or host.endswith("." + domain) for domain in youtube_domains):
+        if is_youtube(url):
             return "video"
-
         if is_library_page(url):
-            return "file"
-
-        fallback = "file"
-        headers = {"User-Agent": self.settings.user_agent, "Accept-Encoding": "identity"}
-        try:
-            with inspect_response(url, headers, for_routing=True) as response:
-                if response.ok:
-                    disposition = response.headers.get("Content-Disposition", "")
-                    mime = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
-                    if disposition.partition(";")[0].strip().lower() == "attachment" or disposition_name(disposition):
-                        return "file"
-                    if "mpegurl" in mime or mime == "application/dash+xml":
-                        fallback = "media"
-                    elif mime.startswith(("video/", "audio/")):
-                        return "media"  # One encoded file, with no selectable resolution.
-                    elif mime and mime not in ("text/html", "application/xhtml+xml"):
-                        return "file"
-        except requests.RequestException:
-            pass
-
-        # Generic extraction can return an arbitrary binary URL as "unknown_video".
-        try:
-            with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
-                info = ydl.extract_info(url, download=False, process=False)
-            if not info or (info.get("direct") and info.get("ext") in (None, "unknown_video")):
-                return fallback
-            heights = {fmt["height"] for fmt in info.get("formats") or []
-                       if fmt.get("height") and fmt.get("vcodec") != "none"}
-            return "video" if len(heights) > 1 else "media"
-        except Exception:
-            return fallback
+            raise ValueError("Open this ChatGPT Library link in your signed-in browser.")
+        return inspect_link(url, self.settings.user_agent, need_name=False).kind
 
     def add_download(self, url, dest_folder, file_name, segments, schedule_time,
                      resolution="Best", on_created=None, expected_sha256="", download_kind=None):

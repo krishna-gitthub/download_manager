@@ -22,7 +22,8 @@ from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtCore import QUrl, Qt, QTimer, QDateTime, QObject, pyqtSignal
 
 from download_manager import DownloadManager
-from segmented_downloader import normalize_sha256
+from segmented_downloader import normalize_sha256, is_library_page
+from link_preview import LinkPreview
 from settings import SettingsManager
 from logger import Logger
 from download_details_window import DownloadDetailsWindow
@@ -31,16 +32,23 @@ from download_details_window import DownloadDetailsWindow
 # ADD URL DIALOG CLASS
 # ==============================================================================
 class LinkCheck(QObject):
-    finished = pyqtSignal(int, str, str)
+    finished = pyqtSignal(int, object, str)
 
 
 class AddUrlDialog(QDialog):
-    def __init__(self, default_folder, classify_url, prefill_url=""):
+    def __init__(self, default_folder, preview_url, prefill_url=""):
         super().__init__()
         self.setWindowTitle("Add New Download")
-        self.classify_url = classify_url
+        self.preview_url = preview_url
+        self.preview = None
+        self.active_checks = 0
+        self.waiting_to_check = False
+        self.debounce = QTimer(self)
+        self.debounce.setSingleShot(True)
+        self.debounce.setInterval(350)
+        self.debounce.timeout.connect(self.start_preview)
         self.link_check = LinkCheck()
-        self.link_check.finished.connect(self.checked)
+        self.link_check.finished.connect(self.receive_preview)
         self.revision = 0
         self.kind = None
         self.default_folder = default_folder
@@ -52,9 +60,14 @@ class AddUrlDialog(QDialog):
         layout.addWidget(QLabel("URL:"))
         self.url_edit = QLineEdit(prefill_url)
         layout.addWidget(self.url_edit)
-        layout.addWidget(QLabel("Save As:"))
+        self.preview_label = QLabel()
+        self.preview_label.setTextFormat(Qt.PlainText)
+        self.preview_label.setWordWrap(True)
+        layout.addWidget(self.preview_label)
+        layout.addWidget(QLabel("Destination folder:"))
         folder_layout = QHBoxLayout()
         self.folder_edit = QLineEdit(self.default_folder)
+        self.folder_edit.setPlaceholderText(self.default_folder)
         browse_btn = QPushButton("Browse")
         browse_btn.clicked.connect(self.browse_folder)
         folder_layout.addWidget(self.folder_edit)
@@ -81,7 +94,7 @@ class AddUrlDialog(QDialog):
         video_layout.setContentsMargins(0, 0, 0, 0)
         video_layout.addWidget(QLabel("Maximum video resolution:"))
         self.resolution_combo = QComboBox()
-        self.resolution_combo.addItems(["Best", "1080p", "720p", "480p", "360p"])
+        self.resolution_combo.currentTextChanged.connect(self.update_preview_text)
         video_layout.addWidget(self.resolution_combo)
         layout.addWidget(self.video_options)
         layout.addWidget(QLabel("Schedule Download (optional):"))
@@ -97,58 +110,115 @@ class AddUrlDialog(QDialog):
         btn_layout.addWidget(self.ok_btn)
         btn_layout.addWidget(cancel_btn)
         layout.addLayout(btn_layout)
+        self.file_edit.textChanged.connect(self.update_preview_text)
         self.url_edit.textChanged.connect(self.reset_options)
         self.reset_options()
 
     def reset_options(self):
         self.revision += 1
+        self.debounce.stop()
+        self.waiting_to_check = False
+        self.preview = None
         self.kind = None
         self.file_options.hide()
         self.video_options.hide()
-        self.ok_btn.setText("Check link")
-        self.ok_btn.setEnabled(bool(self.url_edit.text().strip()))
+        self.resolution_combo.clear()
+        self.preview_label.clear()
+        self.ok_btn.setText("Start Download")
+        self.ok_btn.setEnabled(False)
+        url = self.url_edit.text().strip()
+        if not url:
+            return
+        try:
+            parsed = urlsplit(url)
+            valid = parsed.scheme in ("http", "https", "ftp") and parsed.hostname and not any(c.isspace() for c in url)
+        except ValueError:
+            valid = False
+        if not valid:
+            self.preview_label.setText("Enter a complete download URL.")
+        elif is_library_page(url):
+            self.checked(self.revision, LinkPreview("browser", "ChatGPT Library"), "")
+        else:
+            self.preview_label.setText("Checking link…")
+            self.debounce.start()
 
-    def checked(self, revision, kind, error):
+    def start_preview(self):
+        self.ok_btn.setEnabled(False)
+        self.preview_label.setText("Checking link…")
+        if self.active_checks >= 2:
+            self.waiting_to_check = True
+            return
+        self.active_checks += 1
+        probe, signal = self.preview_url, self.link_check
+        url, revision = self.url_edit.text().strip(), self.revision
+
+        def check():
+            try:
+                result = probe(url)
+            except Exception as exc:
+                signal.finished.emit(revision, None, str(exc) or "Could not check this link.")
+            else:
+                signal.finished.emit(revision, result, "")
+
+        threading.Thread(target=check, name="link-preview", daemon=True).start()
+
+    def receive_preview(self, revision, preview, error):
+        self.active_checks -= 1
+        self.checked(revision, preview, error)
+        if self.waiting_to_check:
+            self.waiting_to_check = False
+            self.start_preview()
+
+    def checked(self, revision, preview, error):
         if revision != self.revision:
             return
         self.ok_btn.setEnabled(True)
         if error:
-            self.ok_btn.setText("Check link")
-            QMessageBox.warning(self, "Could not check link", error)
+            self.preview_label.setText(error)
+            self.ok_btn.setText("Retry preview")
             return
-        self.kind = kind
-        self.file_options.setVisible(kind == "file")
-        self.video_options.setVisible(kind == "video")
+        self.preview = preview
+        self.kind = preview.kind
+        if self.kind == "browser":
+            self.preview_label.setText("Open this ChatGPT Library link in your signed-in browser to download the file.")
+            self.ok_btn.setText("Open in browser")
+            return
+        self.file_options.setVisible(self.kind == "file")
+        self.video_options.setVisible(self.kind == "video")
+        if self.kind == "video":
+            self.resolution_combo.addItems(["Best", *(f"{h}p" for h in preview.sizes_by_height)])
         self.ok_btn.setText("Start Download")
+        self.update_preview_text()
+
+    def update_preview_text(self):
+        if self.preview is None or self.kind == "browser":
+            return
+        size = self.preview.size
+        choice = self.resolution_combo.currentText()
+        if self.kind == "video" and choice.endswith("p"):
+            size = self.preview.sizes_by_height[int(choice[:-1])]
+        name = self.file_edit.text().strip() or self.preview.name or "Unknown"
+        self.preview_label.setText(f"{name}\nSize: {format_bytes(size, self.kind != 'file')}")
 
     def done(self, result):
         self.revision += 1
+        self.debounce.stop()
+        self.waiting_to_check = False
         super().done(result)
 
     def accept(self):
+        if not self.ok_btn.isEnabled():
+            return
+        if self.kind is None:
+            self.start_preview()
+            return
+        if self.kind == "browser":
+            if QDesktopServices.openUrl(QUrl(self.url_edit.text().strip())):
+                self.reject()
+            else:
+                self.preview_label.setText("Could not open the default browser. Copy the link into your browser.")
+            return
         try:
-            if self.kind is None:
-                if not self.ok_btn.isEnabled():
-                    return
-                url = self.url_edit.text().strip()
-                parsed = urlsplit(url)
-                if parsed.scheme not in ("http", "https", "ftp") or not parsed.hostname:
-                    QMessageBox.warning(self, "Invalid URL", "Enter a complete download URL.")
-                    return
-                self.ok_btn.setText("Checking link…")
-                self.ok_btn.setEnabled(False)
-                classify, signal, revision = self.classify_url, self.link_check, self.revision
-
-                def check():
-                    try:
-                        kind = classify(url)
-                    except Exception as exc:
-                        signal.finished.emit(revision, "", str(exc))
-                    else:
-                        signal.finished.emit(revision, kind, "")
-
-                threading.Thread(target=check, daemon=True).start()
-                return
             if self.kind == "file":
                 normalize_sha256(self.hash_edit.text())
         except ValueError as exc:
@@ -458,7 +528,7 @@ class IDMMainWindow(QMainWindow):
     def add_url_dialog(self, prefill_url=""):
         if not isinstance(prefill_url, str):
             prefill_url = ""
-        dialog = AddUrlDialog(self.settings.default_download_dir, self.download_manager.classify_url, prefill_url)
+        dialog = AddUrlDialog(self.settings.default_download_dir, self.download_manager.preview_url, prefill_url)
         if dialog.exec_() == QDialog.Accepted:
             info = dialog.get_info()
             try:

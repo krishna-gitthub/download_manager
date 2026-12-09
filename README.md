@@ -45,8 +45,8 @@ python main.py
 ```
 
 1.  Click **Add URL**, or use **Add copied link** if clipboard prompts are enabled.
-2.  Select the destination folder and number of segments.
-3.  Click **"Start Download"**.
+2.  Paste a URL to preview its name or title and size. Choose the destination folder. Direct files, including downloadable MP4 and MP3 files, support segments and an optional SHA-256 checksum. A single downloaded part is verified and renamed in place.
+3.  For videos with multiple resolutions, choose an available maximum resolution or leave **Best** selected. Click **Start Download**. ChatGPT Library links provide **Open in browser**.
 
 ## 🏗️ Technical Architecture
 

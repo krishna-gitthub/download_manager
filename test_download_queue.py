@@ -131,19 +131,34 @@ class QueueTests(unittest.TestCase):
 
     def test_download_options_follow_metadata(self):
         url = "https://example.invalid/download?id=123"
-        with patch("download_manager.inspect_response") as probe:
+        with patch("link_preview.inspect_response") as probe:
             response = probe.return_value.__enter__.return_value
-            for mime, kind in (("application/octet-stream", "file"), ("video/mp4", "media"),
-                               ("audio/mpeg", "media")):
-                response.headers = {"Content-Type": mime}
-                self.assertEqual(self.manager.classify_url(url), kind)
-            response.headers = {"Content-Type": "application/vnd.apple.mpegurl"}
-            with patch("download_manager.yt_dlp.YoutubeDL", create=True) as ydl:
-                extract = ydl.return_value.__enter__.return_value.extract_info
-                extract.return_value = {"formats": [{"vcodec": "none"}]}
-                self.assertEqual(self.manager.classify_url(url), "media")
-                extract.return_value = {"formats": [{"height": 720}, {"height": 1080}]}
-                self.assertEqual(self.manager.classify_url(url), "video")
+            response.url = url
+            for mime, filename in (("application/octet-stream", "model.gguf"), ("video/mp4", "clip.mp4"),
+                                   ("audio/mpeg", "track.mp3")):
+                response.headers = {"Content-Type": mime, "Content-Length": "123"}
+                response.url = "https://example.invalid/" + filename
+                preview = self.manager.preview_url(url)
+                self.assertEqual((preview.kind, preview.name, preview.size), ("file", filename, 123))
+                scheduled = datetime.datetime.now() + datetime.timedelta(days=1)
+                task = self.manager.add_download(url, self.dest, "", 1, scheduled, expected_sha256="ab" * 32)
+                self.assertEqual(task.expected_sha256, "ab" * 32)
             probe.reset_mock()
             self.assertEqual(self.manager.classify_url("https://youtu.be/example"), "video")
+            self.assertEqual(self.manager.preview_url("https://chatgpt.com/library?file_id=abc").kind, "browser")
             probe.assert_not_called()
+
+    def test_video_preview_offers_source_heights_and_selected_sizes(self):
+        formats = [{"format_id": str(h), "url": f"https://example.invalid/{h}.mp4", "ext": "mp4",
+                    "height": h, "vcodec": "avc1", "acodec": "aac", "filesize": size}
+                   for h, size in ((360, 1200), (1440, 6000))]
+        info = dict(formats[-1], title="Example", formats=formats)
+        with patch("link_preview.yt_dlp.YoutubeDL.extract_info", return_value=info):
+            preview = self.manager.preview_url("https://youtu.be/example")
+            self.assertEqual((preview.kind, preview.name, preview.size), ("video", "Example", 6000))
+            self.assertEqual(preview.sizes_by_height, {1440: 6000, 360: 1200})
+            with patch("link_preview.inspect_response") as probe:
+                response = probe.return_value.__enter__.return_value
+                response.url = "https://example.invalid/stream.m3u8"
+                response.headers = {"Content-Type": "application/vnd.apple.mpegurl"}
+                self.assertEqual(self.manager.preview_url(response.url).kind, "video")

@@ -75,7 +75,7 @@ class DownloadDetailsWindow(QDialog):
         if status == "Completed" and getattr(self.task, "expected_sha256", ""):
             text = "Completed (SHA-256 verified)"
         self.status_label.setText(f"<b>Status:</b> {text}")
-        self.stop_btn.setEnabled(status in ("Downloading", "Paused", "Queued", "Scheduled", "Initializing", "Merging"))
+        self.stop_btn.setEnabled(status in ("Downloading", "Paused", "Queued", "Scheduled", "Initializing", "Merging", "Verifying"))
         if status == "Downloading":
             self.pause_resume_btn.setText("Pause")
             self.pause_resume_btn.setEnabled(True)

@@ -98,7 +98,7 @@ class Segment:
                             if self.budget and not self.ranged and limit is not None:
                                 # A GET can reveal a size that was absent from HEAD.
                                 # A retry of a full response starts after truncating its old part.
-                                self.budget.reserve(2 * limit, "Downloading and merging")
+                                self.budget.reserve(limit, "Downloading")
                             for chunk in response.iter_content(chunk_size=128 * 1024):
                                 while not pause_event.is_set() and not cancelled():
                                     time.sleep(0.1)
@@ -109,10 +109,10 @@ class Segment:
                                     raise ValueError("Response exceeds the expected byte count")
                                 if self.budget:
                                     if limit is None:
-                                        # Space for this write and the eventual copy of all bytes seen.
-                                        self.budget.reserve(self.downloaded + 2 * len(chunk), "Downloading and merging")
+                                        # Full responses become the final file by rename.
+                                        self.budget.reserve(len(chunk), "Downloading")
                                     else:
-                                        self.budget.before_write("Downloading and merging")
+                                        self.budget.before_write("Downloading")
                                 part.write(chunk)
                                 if self.budget:
                                     self.budget.written(len(chunk))

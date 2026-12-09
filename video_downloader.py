@@ -10,6 +10,13 @@ import yt_dlp
 from yt_dlp.postprocessor.common import PostProcessor
 from base_task import BaseDownloadTask
 
+def video_format(resolution):
+    if resolution.lower() == "best":
+        return "bestvideo+bestaudio/best"
+    height = resolution.lower().removesuffix("p")
+    return f"bestvideo[height<={height}]+bestaudio/best[height<={height}]"
+
+
 class SelectedStreamsPP(PostProcessor):
     """Capture the formats selected for this output before the individual transfers."""
 
@@ -53,6 +60,7 @@ class VideoDownloadTask(BaseDownloadTask):
 
         ydl_opts = {
             'outtmpl': outtmpl,
+            'format': video_format(self.resolution),
             'progress_hooks': [self._progress_hook],
             'post_hooks': [self._final_file],
             'noplaylist': True,
@@ -68,17 +76,6 @@ class VideoDownloadTask(BaseDownloadTask):
             # ----------------------------------------
         }
 
-        # --- NEW FIX: RELAXED FORMAT SELECTION ---
-        if self.resolution.lower() != "best":
-            height = self.resolution.lower().replace("p", "")
-            # We removed [ext=mp4]. We now ask for "Best video under X height + Best Audio"
-            # yt-dlp will pick VP9 (WebM) if that's the only 1080p source, and FFmpeg will fix it later.
-            ydl_opts['format'] = f'bestvideo[height<={height}]+bestaudio/best[height<={height}]'
-        else:
-            # Even for "Best", we prefer separate streams for max quality
-            ydl_opts['format'] = 'bestvideo+bestaudio/best'
-        # -----------------------------------------
-            
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 ydl.add_post_processor(SelectedStreamsPP(ydl, self), when="before_dl")

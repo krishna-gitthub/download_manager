@@ -28,6 +28,8 @@ class SegmentedTests(unittest.TestCase):
 
             def do_HEAD(self):
                 self.send_response(200)
+                if case.mode == "no_ranges":
+                    self.send_header("Accept-Ranges", "none")
                 if case.etag:
                     self.send_header("ETag", case.etag)
                 if case.mode not in ("unknown", "chunked"):
@@ -238,17 +240,51 @@ class SegmentedTests(unittest.TestCase):
             self.check_success()
         self.assertEqual(self.requests, ["bytes=128-255"])
 
+    def test_single_part_uses_one_copy_and_preserves_existing_destination(self):
+        self.task.num_segments = 1
+        self.task.expected_sha256 = hashlib.sha256(self.payload).hexdigest()
+        self.path.write_bytes(b"original")
+        with patch("disk_budget.shutil.disk_usage", return_value=SimpleNamespace(free=1536)), \
+             patch("segmented_downloader.tempfile.NamedTemporaryFile", side_effect=AssertionError("extra copy")):
+            self.check_success()
+        self.assertIn("Verifying", self.states)
+        self.assertNotIn("Merging", self.states)
+        self.assertEqual(Path(self.task.final_filepath).name, "test (1).bin")
+        self.assertEqual(self.path.read_bytes(), b"original")
+
+    def test_single_part_retry_and_checksum_mismatch(self):
+        self.task.num_segments = 1
+        self.task.expected_sha256 = "0" * 64
+        self.check_failure()
+        self.assertFalse(self.path.exists())
+        self.assertFalse((self.task._part_dir / "source.json").exists())
+        self.task.expected_sha256 = hashlib.sha256(self.payload).hexdigest()
+        with patch("segmented_downloader.os.replace", side_effect=PermissionError("busy")):
+            self.check_failure()
+        self.requests.clear()
+        self.check_success()
+        self.assertEqual(self.requests, [])
+
+    def test_declared_no_ranges_reserves_one_copy(self):
+        self.mode = "no_ranges"
+        with patch("disk_budget.shutil.disk_usage", return_value=SimpleNamespace(free=len(self.payload))):
+            self.check_success()
+        self.assertEqual(self.requests, [None])
+
     def test_unknown_head_length_checked_before_first_write(self):
         self.mode = "unknown"
-        with patch("disk_budget.shutil.disk_usage", return_value=SimpleNamespace(free=1024)):
+        with patch("disk_budget.shutil.disk_usage", return_value=SimpleNamespace(free=1023)):
             self.check_failure()
         self.assertEqual(self.requests, [None])
         self.assertEqual(next(self.task._part_dir.glob("*.part_full")).stat().st_size, 0)
+        with patch("disk_budget.shutil.disk_usage", return_value=SimpleNamespace(free=1024)):
+            self.check_success()
 
-    def test_stream_without_length_keeps_room_for_merge(self):
+    def test_stream_without_length_checks_each_chunk(self):
         self.mode = "chunked"
         self.payload *= 512
-        with patch("disk_budget.shutil.disk_usage", return_value=SimpleNamespace(free=256 * 1024)):
+        with patch("disk_budget.shutil.disk_usage",
+                   side_effect=[SimpleNamespace(free=128 * 1024), SimpleNamespace(free=0)]):
             self.check_failure()
         self.assertEqual(next(self.task._part_dir.glob("*.part_full")).stat().st_size, 128 * 1024)
         self.assertFalse(self.path.exists())

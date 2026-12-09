@@ -124,7 +124,10 @@ class SegmentedDownloadTask(BaseDownloadTask):
 
             if self._attempt_stop.is_set():
                 return
-            self._merge_segments()
+            if len(self._segments) == 1:
+                self._finish_single_part(self._segments[0])
+            else:
+                self._merge_segments()
             if not self.final_filepath:
                 return
             try:
@@ -151,7 +154,11 @@ class SegmentedDownloadTask(BaseDownloadTask):
         for seg in self._segments:
             seg.downloaded = seg.resume_offset()
             reusable += seg.downloaded
-        self._budget.reserve(2 * self._expected_size - reusable, "Downloading and merging")
+        required = self._expected_size - reusable
+        if len(self._segments) > 1:
+            self._budget.reserve(required + self._expected_size, "Downloading and merging")
+        else:
+            self._budget.reserve(required, "Downloading")
 
     def _download_parts(self):
         abort = threading.Event()
@@ -176,6 +183,7 @@ class SegmentedDownloadTask(BaseDownloadTask):
                 check_file_response(r, self.file_name if self._requested_name else os.path.basename(urlsplit(self.url).path))
                 tag = r.headers.get("ETag", "").strip()
                 self._etag = tag if re.fullmatch(r'"[^"\s]*"', tag) else None
+                self._ranges_disabled = r.headers.get("Accept-Ranges", "").strip().lower() == "none"
                 length = r.headers.get("Content-Length")
                 self._expected_size = int(length) if length is not None else None
                 self.file_size = self._expected_size or 0
@@ -192,7 +200,7 @@ class SegmentedDownloadTask(BaseDownloadTask):
                        self.logger, self.settings, file_size=self._expected_size, etag=self._etag, budget=self._budget)
 
     def _create_segments(self):
-        count = min(self.num_segments, self.file_size) if self._etag else 0
+        count = min(self.num_segments, self.file_size) if self._etag and not self._ranges_disabled else 0
         if count < 1:
             self._segments = [self._segment(0, None)]
             return
@@ -229,6 +237,25 @@ class SegmentedDownloadTask(BaseDownloadTask):
             
             done.wait(1)
 
+    def _finish_single_part(self, segment):
+        path = Path(segment.temp_path)
+        size = path.stat().st_size
+        if not segment.is_finished or size != segment.downloaded:
+            raise IOError("Downloaded part is incomplete or its size changed")
+        if self._expected_size is not None and size != self._expected_size:
+            raise IOError("Downloaded file size differs from expected size")
+        if self.expected_sha256:
+            self.update_status("Verifying")
+            digest = hashlib.sha256()
+            with path.open("rb") as part:
+                while chunk := part.read(1024 * 1024):
+                    if self._attempt_stop.is_set():
+                        return
+                    digest.update(chunk)
+            self._check_digest(digest)
+        if not self._attempt_stop.is_set():
+            self._publish(path)
+
     def _merge_segments(self):
         total = sum(seg.downloaded for seg in self._segments)
         self.merge_counts = (0, total)
@@ -237,7 +264,6 @@ class SegmentedDownloadTask(BaseDownloadTask):
         digest = hashlib.sha256() if self.expected_sha256 else None
         copied = 0
         next_update = 0.0
-        final_path = os.path.join(self.dest_folder, self.file_name)
         staging_path = None
         try:
             with tempfile.NamedTemporaryFile(dir=self.dest_folder, delete=False) as merged:
@@ -269,33 +295,39 @@ class SegmentedDownloadTask(BaseDownloadTask):
                 raise IOError("Merged file size differs from expected size")
             if self._attempt_stop.is_set():
                 return
-            if digest is not None and digest.hexdigest() != self.expected_sha256:
-                # Invalidate these parts across restarts. A manual retry must fetch fresh bytes.
-                (self._part_dir / "source.json").unlink(missing_ok=True)
-                raise ValueError(f"SHA-256 mismatch.\nExpected: {self.expected_sha256}\n"
-                                 f"Received: {digest.hexdigest()}\n"
-                                 "Check the publisher’s hash. Resume will download a fresh copy.")
-            target = Path(final_path)
-            candidate = target
-            index = 1
-            while True:
-                try:
-                    with candidate.open("xb"):
-                        pass
-                    break
-                except FileExistsError:
-                    candidate = target.with_name(f"{target.stem} ({index}){target.suffix}")
-                    index += 1
-            try:
-                os.replace(staging_path, candidate)
-            except OSError:
-                candidate.unlink()
-                raise
+            self._check_digest(digest)
+            self._publish(staging_path)
             staging_path = None
-            self.final_filepath = str(candidate)
-            self.file_name = candidate.name
-            self.file_size = candidate.stat().st_size
-            self.signals.file_info.emit(self, self.file_name, self.file_size, False)
         finally:
             if staging_path is not None:
                 os.remove(staging_path)
+
+    def _check_digest(self, digest):
+        if digest is not None and digest.hexdigest() != self.expected_sha256:
+            # Invalidate these parts across restarts. A manual retry must fetch fresh bytes.
+            (self._part_dir / "source.json").unlink(missing_ok=True)
+            raise ValueError(f"SHA-256 mismatch.\nExpected: {self.expected_sha256}\n"
+                             f"Received: {digest.hexdigest()}\n"
+                             "Check the publisher’s hash. Resume will download a fresh copy.")
+
+    def _publish(self, verified_path):
+        target = Path(self.dest_folder, self.file_name)
+        candidate = target
+        index = 1
+        while True:
+            try:
+                with candidate.open("xb"):
+                    pass
+                break
+            except FileExistsError:
+                candidate = target.with_name(f"{target.stem} ({index}){target.suffix}")
+                index += 1
+        try:
+            os.replace(verified_path, candidate)
+        except OSError:
+            candidate.unlink()
+            raise
+        self.final_filepath = str(candidate)
+        self.file_name = candidate.name
+        self.file_size = candidate.stat().st_size
+        self.signals.file_info.emit(self, self.file_name, self.file_size, False)

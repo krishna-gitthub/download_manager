@@ -51,9 +51,22 @@ def inspect_response(url, headers, need_name=False, for_routing=False):
     response = requests.head(url, headers=headers, allow_redirects=True, timeout=15)
     # Some CDNs reject HEAD or only include disposition/type on GET. Stream the
     # probe so closing it does not read a large model into memory.
-    if (response.status_code in (400, 403, 405, 501)
-            or for_routing and not response.headers.get("Content-Type")
-            or need_name and not disposition_name(response.headers.get("Content-Disposition", ""))):
+    needs_get = response.status_code in (400, 403, 405, 501)
+    refine = response.ok and (
+        (for_routing and not response.headers.get("Content-Type"))
+        or (need_name and not disposition_name(response.headers.get("Content-Disposition", "")))
+    )
+    if not (needs_get or refine):
+        return response
+    try:
+        probe = requests.get(url, headers=headers, stream=True, allow_redirects=True, timeout=15)
+    except requests.RequestException:
+        if refine:
+            return response
         response.close()
-        return requests.get(url, headers=headers, stream=True, allow_redirects=True, timeout=15)
-    return response
+        raise
+    if refine and not probe.ok:
+        probe.close()
+        return response
+    response.close()
+    return probe
