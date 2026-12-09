@@ -5,6 +5,7 @@ main_window.py – Main window for IDM Clone Professional Edition.
 
 import sys
 import datetime
+from html import escape
 import sqlite3
 import threading
 from urllib.parse import urlsplit
@@ -16,10 +17,10 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QTableWidget, QTableWidgetItem, QProgressBar,
     QVBoxLayout, QWidget, QAction, QToolBar, QMenu, QDialog, QLabel, QLineEdit,
     QPushButton, QFileDialog, QSpinBox, QDateTimeEdit, QHBoxLayout, QMessageBox,
-    QComboBox
+    QComboBox, QToolTip
 )
 from PyQt5.QtGui import QDesktopServices
-from PyQt5.QtCore import QUrl, Qt, QTimer, QDateTime, QObject, pyqtSignal
+from PyQt5.QtCore import QUrl, Qt, QTimer, QDateTime, QObject, pyqtSignal, QEvent
 
 from download_manager import DownloadManager
 from segmented_downloader import normalize_sha256, is_library_page
@@ -250,6 +251,23 @@ class AddUrlDialog(QDialog):
 # ==============================================================================
 # MAIN WINDOW CLASS
 # ==============================================================================
+class DownloadTable(QTableWidget):
+    def viewportEvent(self, event):
+        if event.type() == QEvent.ToolTip:
+            row = self.rowAt(event.pos().y())
+            item = self.item(row, 0) if row >= 0 else None
+            task = item.data(Qt.UserRole) if item else None
+            if task:
+                location = task.final_filepath or task.dest_folder
+                lines = [f"URL: {task.url}", f"Location: {location}"]
+                if task.status == "Error" and task.error_message:
+                    lines.append(task.error_message)
+                tooltip = "<qt>" + "<br>".join(escape(line) for line in lines).replace("\n", "<br>") + "</qt>"
+                QToolTip.showText(event.globalPos(), tooltip, self.viewport())
+                return True
+        return super().viewportEvent(event)
+
+
 class IDMMainWindow(QMainWindow):
     def __init__(self, database_path=None):
         super().__init__()
@@ -277,7 +295,9 @@ class IDMMainWindow(QMainWindow):
         self.layout = QVBoxLayout(self.central_widget)
         self.create_menu_bar()
         self.create_toolbar()
-        self.table = QTableWidget(0, 7)
+        self.table = DownloadTable(0, 7)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self.show_row_menu)
         self.table.setHorizontalHeaderLabels([
             "File Name", "Size", "Status", "Progress", "Speed", "Time Left", "Date Added"
         ])
@@ -371,6 +391,7 @@ class IDMMainWindow(QMainWindow):
         self.table.setItem(row, 2, QTableWidgetItem(task.status))
         self.show_status_text(task)
         progress_bar = QProgressBar()
+        progress_bar.setAttribute(Qt.WA_TransparentForMouseEvents)
         progress = getattr(task, "saved_progress", 0)
         progress_bar.setRange(0, 0 if progress < 0 else 100)
         if progress >= 0:
@@ -475,30 +496,30 @@ class IDMMainWindow(QMainWindow):
             self.on_task_status_changed(task, "Error")
             QMessageBox.critical(self, "Download Error", f"{task.file_name or task.url}\n\n{error_message}")
 
-    def completed_selection(self):
+    def single_selection(self):
         if len(self.table.selectionModel().selectedRows()) == 1:
-            task = self.get_selected_task()
-            if task and task.status == "Completed" and task.final_filepath:
-                return task
+            return self.get_selected_task()
         return None
 
     def update_file_actions(self):
-        enabled = self.completed_selection() is not None
-        self.open_action.setEnabled(enabled)
-        self.folder_action.setEnabled(enabled)
+        task = self.single_selection()
+        self.open_action.setEnabled(bool(task and task.status == "Completed" and task.final_filepath))
+        self.folder_action.setEnabled(bool(task and (task.dest_folder or task.final_filepath)))
 
     def open_selected_file(self):
-        self.open_output(False)
+        self.open_output(self.single_selection(), False)
 
     def show_selected_in_folder(self):
-        self.open_output(True)
+        self.open_output(self.single_selection(), True)
 
-    def open_output(self, reveal):
-        task = self.completed_selection()
-        if task is None:
+    def open_output(self, task, reveal):
+        if not task:
             return
-        path = os.path.abspath(task.final_filepath)
-        folder = os.path.dirname(path)
+        completed = task.status == "Completed" and bool(task.final_filepath)
+        if not reveal and not completed:
+            return
+        path = os.path.abspath(task.final_filepath) if completed else ""
+        folder = os.path.dirname(path) if completed else os.path.abspath(task.dest_folder)
         try:
             if reveal and not os.path.isdir(folder):
                 raise OSError(f"The download folder could not be found.\n{folder}")
@@ -569,28 +590,89 @@ class IDMMainWindow(QMainWindow):
         if task:
             self.download_manager.stop_task(task)
 
+    def show_row_menu(self, pos):
+        index = self.table.indexAt(pos)
+        if not index.isValid():
+            return
+        row = index.row()
+        task = self.table.item(row, 0).data(Qt.UserRole)
+        self.table.clearSelection()
+        self.table.selectRow(row)
+        menu = QMenu(self)
+        completed = task.status == "Completed" and bool(task.final_filepath)
+        open_file = menu.addAction("Open File")
+        open_file.setEnabled(completed)
+        show_folder = menu.addAction("Show in Folder")
+        show_folder.setEnabled(bool(task.dest_folder or task.final_filepath))
+        copy_url = menu.addAction("Copy URL")
+        menu.addSeparator()
+        resume = menu.addAction("Resume")
+        resume.setEnabled(task.status in ("Paused", "Stopped", "Error"))
+        pause = menu.addAction("Pause")
+        pause.setEnabled(task.status == "Downloading")
+        stop = menu.addAction("Stop")
+        stoppable = ("Queued", "Scheduled", "Initializing", "Downloading", "Paused", "Merging", "Verifying")
+        stop.setEnabled(task.status in stoppable)
+        menu.addSeparator()
+        delete = menu.addAction("Delete…")
+
+        chosen = menu.exec_(self.table.viewport().mapToGlobal(pos))
+        menu.deleteLater()
+        if chosen is None or task not in self.task_row_map:
+            return
+        if chosen == open_file or chosen == show_folder:
+            self.open_output(task, chosen == show_folder)
+        elif chosen == copy_url:
+            QApplication.clipboard().setText(task.url)
+        elif chosen == resume:
+            self.download_manager.resume_task(task)
+        elif chosen == pause:
+            self.download_manager.stop_task(task, pause_only=True)
+        elif chosen == stop and task.status in stoppable:
+            self.download_manager.stop_task(task)
+        elif chosen == delete:
+            self.confirm_removal(task)
+
     def delete_selected(self):
         task = self.get_selected_task()
         if task:
-            reply = QMessageBox.question(self, "Confirm Delete",
-                                         f"Are you sure you want to delete this download?\n({task.file_name})",
-                                         QMessageBox.Yes | QMessageBox.No)
-            if reply == QMessageBox.Yes:
-                try:
-                    self.download_manager.remove_task(task)
-                except (OSError, sqlite3.Error) as exc:
-                    QMessageBox.critical(self, "Could not delete download", str(exc))
-                    return
-                row_to_remove = self.task_row_map.pop(task, -1)
-                details = self.details_windows.pop(task, None)
-                if details is not None:
-                    details.close()
-                    details.deleteLater()
-                if row_to_remove != -1:
-                    self.table.removeRow(row_to_remove)
-                    for t, r in self.task_row_map.items():
-                        if r > row_to_remove:
-                            self.task_row_map[t] -= 1
+            self.confirm_removal(task)
+
+    def confirm_removal(self, task):
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Remove download")
+        dialog.setTextFormat(Qt.PlainText)
+        dialog.setText(task.file_name or task.url)
+        explanation = "Remove from list keeps the finished file. It clears this entry and any temporary segments."
+        output = task.final_filepath if task.status == "Completed" else ""
+        if output:
+            explanation += f"\n\nDelete file from disk also permanently deletes this file:\n{output}"
+        dialog.setInformativeText(explanation)
+        remove = dialog.addButton("Remove from list", QMessageBox.ActionRole)
+        delete = dialog.addButton("Delete file from disk", QMessageBox.DestructiveRole)
+        delete.setEnabled(bool(output) and os.path.isfile(output))
+        cancel = dialog.addButton(QMessageBox.Cancel)
+        dialog.setDefaultButton(cancel)
+        dialog.setEscapeButton(cancel)
+        dialog.exec_()
+        choice = dialog.clickedButton()
+        dialog.deleteLater()
+        if choice not in (remove, delete):
+            return
+        try:
+            self.download_manager.remove_task(task, delete_file=choice == delete)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            QMessageBox.critical(self, "Could not remove download", str(exc))
+            return
+        row = self.task_row_map.pop(task)
+        details = self.details_windows.pop(task, None)
+        if details is not None:
+            details.close()
+            details.deleteLater()
+        self.table.removeRow(row)
+        for other, old_row in self.task_row_map.items():
+            if old_row > row:
+                self.task_row_map[other] = old_row - 1
 
     def set_default_dir(self):
         folder = QFileDialog.getExistingDirectory(self, "Select Default Download Directory")

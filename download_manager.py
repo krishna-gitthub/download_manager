@@ -54,11 +54,13 @@ class DownloadManager:
             task.status = status if status in ("Scheduled", "Completed", "Error") else "Stopped"
             self.tasks.append(task)
 
-    def checkpoint(self):
+    def checkpoint(self, *, exclude=None):
         if self.history is None:
             return
         records = []
         for task in self.get_all_tasks():
+            if task is exclude:
+                continue
             video = isinstance(task, VideoDownloadTask)
             progress = getattr(task, "saved_progress", 0)
             if task.status == "Completed":
@@ -191,20 +193,24 @@ class DownloadManager:
         with self._lock:
             return list(self.tasks)
 
-    def remove_task(self, task):
+    def remove_task(self, task, *, delete_file=False):
+        if task not in self.get_all_tasks():
+            return
+        if delete_file and (task.status != "Completed" or not task.final_filepath):
+            raise ValueError("This download has no recorded completed file.")
+
+        # Commit the history change before stopping a transfer or unlinking its output.
+        self.checkpoint(exclude=task)
+        if delete_file:
+            try:
+                os.remove(task.final_filepath)
+            except OSError:
+                self.checkpoint()  # Keep the entry available for another attempt.
+                raise
         with self._lock:
-            if task not in self.tasks:
-                return
             self._stop(task)
-            index = self.tasks.index(task)
-            self.tasks.pop(index)
+            self.tasks.remove(task)
             cleanup = task not in self._active
-        try:
-            self.checkpoint()
-        except Exception:
-            with self._lock:
-                self.tasks.insert(index, task)
-            raise
         if cleanup and isinstance(task, SegmentedDownloadTask):
             try:
                 task.discard_parts()

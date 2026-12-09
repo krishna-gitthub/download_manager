@@ -48,6 +48,9 @@ python main.py
 2.  Paste a URL to preview its name or title and size. Choose the destination folder. Direct files, including downloadable MP4 and MP3 files, support segments and an optional SHA-256 checksum. A single downloaded part is verified and renamed in place.
 3.  For videos with multiple resolutions, choose an available maximum resolution or leave **Best** selected. Click **Start Download**. ChatGPT Library links provide **Open in browser**.
 
+4. Right-click a download row for file, clipboard, and transfer actions. Hover over the row to see its URL and download location.
+5. Choose **Delete…** to remove the entry from the list or permanently delete the completed file shown in the dialog. Removing an entry clears its temporary segments and keeps its finished file.
+
 ## 🏗️ Technical Architecture
 
   * **GUI:** Built with PyQt5 for a responsive desktop experience.
