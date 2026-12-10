@@ -4,8 +4,8 @@ import re
 import time
 
 import requests
-from ftp_transfer import ftp_response
-from http_policy import TRANSIENT, retry_delay
+from ftp_transfer import ftp_response, is_ftp, FTP_CONNECTION_LIMIT
+from http_policy import TRANSIENT, retry_delay, ServerCooldown
 
 
 def check_file_response(response, filename):
@@ -78,7 +78,9 @@ class Segment:
                 if self.modified and self.ranged:
                     headers["If-Range"] = self.modified
                 try:
-                    request = (ftp_response(self.url, headers) if self.url.lower().startswith("ftp:")
+                    request = (ftp_response(self.url, headers, cancelled=cancelled,
+                                            limit=getattr(self.settings, "ftp_connections_per_host", FTP_CONNECTION_LIMIT))
+                               if is_ftp(self.url)
                                else session.get(self.url, headers=headers, stream=True, timeout=(10, 30)))
                     with request as response:
                         if response.status_code == 412:
@@ -150,11 +152,11 @@ class Segment:
                 except requests.RequestException as exc:
                     if isinstance(exc, requests.HTTPError) and exc.response.status_code not in TRANSIENT:
                         raise
-                    if attempt + 1 == self.MAX_ATTEMPTS:
-                        raise
                     delay = retry_delay(exc.response.headers if exc.response is not None else {}, attempt)
                     if delay > 60:
-                        raise  # Respect a long cooldown without holding a queue slot.
+                        raise ServerCooldown(exc.response, delay) from exc
+                    if attempt + 1 == self.MAX_ATTEMPTS:
+                        raise
                     deadline = time.monotonic() + delay
                     while not cancelled() and time.monotonic() < deadline:
                         time.sleep(0.1)

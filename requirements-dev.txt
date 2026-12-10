@@ -1,0 +1,4 @@
+-r requirements.txt
+pyftpdlib==2.2.0
+pyOpenSSL==26.5.1
+cryptography==51.0.1

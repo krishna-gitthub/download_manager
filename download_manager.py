@@ -7,8 +7,10 @@ import threading
 import datetime
 from link_preview import inspect_link, is_youtube
 
+from ftp_transfer import FTP_CONNECTION_LIMIT
 from logger import Logger
-from settings import SettingsManager
+from settings import SettingsManager, concurrency_limit
+from url_privacy import account_tag, has_credentials, public_url
 from segmented_downloader import SegmentedDownloadTask, is_library_page
 from video_downloader import VideoDownloadTask
 
@@ -78,6 +80,13 @@ class DownloadManager:
             raise ValueError("Unknown task type in download history")
         task.task_id = task_id
         task.file_name = record["name"]
+        task.needs_credentials = record.get("requires_credentials") is True
+        task.saved_account = record.get("account_tag", "")
+        if isinstance(task, SegmentedDownloadTask) and task.needs_credentials:
+            try:
+                task.clean_legacy_manifest()
+            except OSError as exc:
+                self.logger.warning(f"Could not clean saved transfer metadata for {task.display_url}: {exc}")
         task.date_added = datetime.datetime.fromisoformat(record["added"])
         task.file_size = record["size"]
         task.size_is_estimate = record["estimated"]
@@ -93,6 +102,8 @@ class DownloadManager:
             task.downloaded_bytes = record["received"]
         status = record["status"]
         task.status = status if status in ("Scheduled", "Completed", "Error") else "Stopped"
+        if task.needs_credentials and task.status == "Scheduled":
+            task.status = "Stopped"
         self.tasks.append(task)
 
     def checkpoint(self, *, exclude=None):
@@ -112,7 +123,9 @@ class DownloadManager:
                 received = sum(part.downloaded for part in task._segments)
                 progress = min(99, 100 * received // task.file_size)
             records.append((task.task_id, dict(
-                version=1, kind="video" if video else "file", url=task.url, folder=task.dest_folder,
+                version=1, kind="video" if video else "file", url=task.display_url, folder=task.dest_folder,
+                requires_credentials=task.needs_credentials or has_credentials(task.url),
+                account_tag=task.saved_account or account_tag(task.url, task.task_id),
                 requested=task._requested_name, name=task.file_name, added=task.date_added.isoformat(),
                 schedule=task.schedule_time.isoformat() if task.schedule_time else None,
                 segments=None if video else task.num_segments, resolution=task.resolution if video else None,
@@ -143,14 +156,15 @@ class DownloadManager:
             return not self._active
 
     def preview_url(self, url):
-        return inspect_link(url, self.settings.user_agent)
+        return inspect_link(url, self.settings.user_agent, ftp_limit=getattr(self.settings, "ftp_connections_per_host", FTP_CONNECTION_LIMIT))
 
     def classify_url(self, url):
         if is_youtube(url):
             return "video"
         if is_library_page(url):
             raise ValueError("Open this ChatGPT Library link in your signed-in browser.")
-        return inspect_link(url, self.settings.user_agent, need_name=False).kind
+        return inspect_link(url, self.settings.user_agent, need_name=False,
+                            ftp_limit=getattr(self.settings, "ftp_connections_per_host", FTP_CONNECTION_LIMIT)).kind
 
     def add_download(self, url, dest_folder, file_name, segments, schedule_time,
                      resolution="Best", on_created=None, expected_sha256="", download_kind=None):
@@ -164,10 +178,10 @@ class DownloadManager:
         if kind in ("video", "media"):
             if expected_sha256 and expected_sha256.strip():
                 raise ValueError("SHA-256 verification is available for direct file downloads only.")
-            self.logger.log(f"Using Video Downloader for: {url}")
+            self.logger.log(f"Using Video Downloader for: {public_url(url)}")
             task = VideoDownloadTask(**task_args, resolution=resolution if kind == "video" else "Best")
         else:
-            self.logger.log(f"Using Segmented Downloader for: {url}")
+            self.logger.log(f"Using Segmented Downloader for: {public_url(url)}")
             task = SegmentedDownloadTask(**task_args, num_segments=segments, expected_sha256=expected_sha256)
 
         scheduled = schedule_time and schedule_time > datetime.datetime.now()
@@ -201,7 +215,7 @@ class DownloadManager:
     def _dispatch(self):
         if self._closing:
             return
-        limit = max(1, int(self.settings.max_concurrent_downloads))
+        limit = concurrency_limit(self.settings.max_concurrent_downloads)
         for task in self._pending.copy():
             if len(self._active) >= limit:
                 break
@@ -216,10 +230,7 @@ class DownloadManager:
 
     def _run_task(self, task):
         try:
-            if isinstance(task, VideoDownloadTask):
-                task.run_download()
-            else:
-                task.start()
+            task.run_download()
         except Exception as exc:
             if not task._stop_event.is_set():
                 task.fail(str(exc))
@@ -269,10 +280,18 @@ class DownloadManager:
             except OSError as exc:
                 self.logger.error(f"Could not remove temporary parts: {exc}")
 
-    def resume_task(self, task):
+    def resume_task(self, task, authenticated_url=None):
         with self._lock:
-            if task.status in ("Error", "Stopped", "Paused"):
-                self._enqueue(task)
+            if task.status not in ("Error", "Stopped", "Paused"):
+                return
+            if task.needs_credentials:
+                if not authenticated_url or not has_credentials(authenticated_url) or public_url(authenticated_url) != task.display_url:
+                    raise ValueError("Enter the original URL with credentials for this download.")
+                if task.saved_account and account_tag(authenticated_url, task.task_id) != task.saved_account:
+                    raise ValueError("Use the same account that started this download.")
+                task.url = authenticated_url
+                task.needs_credentials = False
+            self._enqueue(task)
 
     def _stop(self, task):
         if task in self._pending:

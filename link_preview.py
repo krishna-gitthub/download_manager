@@ -1,9 +1,12 @@
 """Inspect links without starting a download or writing media files."""
+import logging
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 import requests
 import yt_dlp
+from http_policy import ServerCooldown
+from ftp_transfer import is_ftp, FTP_CONNECTION_LIMIT
 
 from file_metadata import disposition_name, inspect_response, suggested_name
 from segmented_downloader import is_library_page
@@ -31,7 +34,7 @@ def stream_size(info):
 
 
 def media_preview(url, user_agent, fallback=None):
-    options = {"quiet": True, "noplaylist": True, "playlistend": 1, "socket_timeout": 15,
+    options = {"quiet": True, "logger": logging.getLogger("IDMCloneLogger"), "noplaylist": True, "playlistend": 1, "socket_timeout": 15,
                "format": video_format("Best"), "http_headers": {"User-Agent": user_agent}}
     with yt_dlp.YoutubeDL(options) as ydl:
         info = ydl.extract_info(url, download=False)
@@ -58,12 +61,11 @@ def media_preview(url, user_agent, fallback=None):
                            stream_size(info), sizes)
 
 
-def inspect_link(url, user_agent, need_name=True):
+def inspect_link(url, user_agent, need_name=True, ftp_limit=FTP_CONNECTION_LIMIT):
     if is_library_page(url):
         return LinkPreview("browser", "ChatGPT Library")
-    parsed = urlsplit(url)
-    if parsed.scheme == "ftp":
-        with inspect_response(url, {}) as response:
+    if is_ftp(url):
+        with inspect_response(url, {}, ftp_limit=ftp_limit) as response:
             length = response.headers.get("Content-Length")
             return LinkPreview("file", suggested_name(response, url), int(length) if length is not None else None)
     if is_youtube(url):
@@ -89,6 +91,8 @@ def inspect_link(url, user_agent, need_name=True):
                 return fallback
             if manifest or mime:
                 fallback = None
+    except ServerCooldown:
+        raise
     except requests.HTTPError as exc:
         if exc.response.status_code in (408, 429):
             raise

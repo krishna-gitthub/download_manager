@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+idm_clone_settings.json
+idm_clone_log.txt
+downloads.sqlite3*
+.download-*/
+.video-*/

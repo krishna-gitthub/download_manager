@@ -2,9 +2,57 @@
 from contextlib import contextmanager
 import ftplib
 import re
+import socket
+import ssl
+import threading
 from urllib.parse import unquote, urlsplit
 
 import requests
+
+
+FTP_CONNECTION_LIMIT = 2
+_connections = {}
+_connection_changed = threading.Condition()
+
+
+def is_ftp(url):
+    return urlsplit(url).scheme in ("ftp", "ftps", "ftp+tls")
+
+
+@contextmanager
+def connection_slot(host, port, limit, cancelled):
+    key = (host.lower().rstrip("."), port)
+    with _connection_changed:
+        while _connections.get(key, 0) >= limit:
+            if cancelled and cancelled():
+                raise InterruptedError("Download stopped.")
+            _connection_changed.wait(0.1)
+        if cancelled and cancelled():
+            raise InterruptedError("Download stopped.")
+        _connections[key] = _connections.get(key, 0) + 1
+    try:
+        yield
+    finally:
+        with _connection_changed:
+            _connections[key] -= 1
+            if not _connections[key]:
+                del _connections[key]
+            _connection_changed.notify_all()
+
+
+class ImplicitFTP_TLS(ftplib.FTP_TLS):
+    """Implicit FTPS negotiates TLS before reading the server greeting."""
+    def connect(self, host, port):
+        self.host, self.port = host, port
+        raw = socket.create_connection((host, port), self.timeout, self.source_address)
+        try:
+            self.sock = self.context.wrap_socket(raw, server_hostname=host)
+        finally:
+            raw.close()
+        self.af = self.sock.family
+        self.file = self.sock.makefile("r", encoding=self.encoding)
+        self.welcome = self.getresp()
+        return self.welcome
 
 
 class FTPResponse:
@@ -16,6 +64,7 @@ class FTPResponse:
         self.data = None
         self.remaining = None
         self.at_eof = False
+        self.completed = False
 
     def raise_for_status(self):
         pass  # FTP reply errors are raised by ftplib.
@@ -30,22 +79,42 @@ class FTPResponse:
                 self.remaining -= len(data)
             yield data
         if self.at_eof:
+            if isinstance(self.data, ssl.SSLSocket):
+                self.data.unwrap().close()
             self.data.close()
             self.connection.voidresp()
+            self.completed = True
 
 
 @contextmanager
-def ftp_response(url, headers=None, *, metadata=False):
+def ftp_response(url, headers=None, *, metadata=False, limit=FTP_CONNECTION_LIMIT, cancelled=None):
+    parsed = urlsplit(url)
+    if not parsed.hostname:
+        raise ValueError("Enter an FTP host.")
+    port = parsed.port or (990 if parsed.scheme == "ftps" else 21)
+    with connection_slot(parsed.hostname, port, limit, cancelled):
+        with _transfer(url, headers or {}, metadata, port) as result:
+            yield result
+
+
+@contextmanager
+def _transfer(url, headers, metadata, port):
     parsed = urlsplit(url)
     path = unquote(parsed.path)
     if not path.rsplit("/", 1)[-1] or any(char in path for char in "\r\n\x00"):
         raise ValueError("Enter an FTP URL pointing to a file.")
-    ftp = ftplib.FTP(timeout=20)
+    if parsed.scheme == "ftp":
+        ftp = ftplib.FTP(timeout=20)
+    else:
+        client = ImplicitFTP_TLS if parsed.scheme == "ftps" else ftplib.FTP_TLS
+        ftp = client(context=ssl.create_default_context(), timeout=20)
     result = FTPResponse(url)
     result.connection = ftp
     try:
-        ftp.connect(parsed.hostname, parsed.port or 21)
+        ftp.connect(parsed.hostname, port)
         ftp.login(unquote(parsed.username or "anonymous"), unquote(parsed.password or ""))
+        if isinstance(ftp, ftplib.FTP_TLS):
+            ftp.prot_p()
         ftp.voidcmd("TYPE I")
         try:
             size = ftp.size(path)
@@ -90,6 +159,12 @@ def ftp_response(url, headers=None, *, metadata=False):
                 result.data = ftp.transfercmd("RETR " + path)
                 result.at_eof = True
         yield result
+        if metadata or result.completed:
+            # Wait for the server to release this login before handing out the slot.
+            try:
+                ftp.quit()
+            except ftplib.all_errors:
+                pass
     except (ftplib.error_temp, EOFError, TimeoutError, ConnectionError) as exc:
         raise requests.ConnectionError(f"FTP connection failed: {exc}") from exc
     finally:

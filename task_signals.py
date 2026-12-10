@@ -16,6 +16,7 @@ class TaskSignals(QObject):
     merge_progress = pyqtSignal(object, object, object)
 
     # Emits (task, status_string)
+    notice = pyqtSignal(object, str)
     status_changed = pyqtSignal(object, str)
 
     # Emits (task, file_name, file_size_bytes_or_None, estimated)

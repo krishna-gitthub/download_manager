@@ -1,6 +1,3 @@
-### Recommended `README.md`
-
-````markdown
 # 🚀 High-Performance IDM Clone (Python)
 
 A multi-threaded download manager aimed at providing IDM-like speeds and reliability. It features file segmentation for general downloads and integrated video extraction for social media sites (YouTube, Instagram, etc.).
@@ -9,7 +6,7 @@ A multi-threaded download manager aimed at providing IDM-like speeds and reliabi
 
 * **⚡ Segmented Downloading:** Uses byte ranges for HTTP(S) and FTP files of known size. HTTP uses a strong ETag, a qualifying Last-Modified date, or an expected SHA-256. FTP uses binary SIZE/MDTM and REST, or an expected hash with SIZE and REST.
 * **🎥 Universal Video Support:** Automatically detects video URLs (YouTube, Instagram, TikTok, etc.) and downloads them using `yt-dlp` integration.
-* **⏯️ Resume Capability:** Resumes validated ranged parts, including a one-segment range. A server that ignores ranges, or a file without a usable validator or expected hash, uses a fresh full transfer. The details window explains this fallback.
+* **⏯️ Resume Capability:** Resumes validated ranged parts, including a one-segment range. A server that ignores ranges, or a file without a usable validator or expected hash, uses a fresh full transfer. The main queue and the details window explain when the server changes the validator or declines a range. For a transient HTTP error, a server-requested wait over 60 seconds releases the queue slot and shows when to resume.
 * **🛡️ Network Resilience:** Includes auto-retry logic with exponential backoff and smart buffering to handle unstable connections.
 * **📋 Clipboard Monitor:** Enable **File → Prompt for copied links** to show an **Add copied link** button when you copy a URL. Your clipboard keeps its contents.
 
@@ -18,13 +15,13 @@ A multi-threaded download manager aimed at providing IDM-like speeds and reliabi
 ### 1. Clone the Repository
 ```bash
 git clone https://github.com/krishna-gitthub/download_manager.git
-cd your-repo-name
-````
+cd download_manager
+```
 
-### 2\. Install Dependencies
+### 2. Install dependencies with Python 3.12
 
 ```bash
-pip install requests PyQt5 yt-dlp
+python -m pip install -r requirements.txt
 ```
 
 ### 3\. ⚠️ Important: Install FFmpeg (Required for Videos)
@@ -59,7 +56,22 @@ Settings, logs, and download history are stored in the per-user IDMClone applica
 
 Video jobs stage their files in a per-download folder. Pause releases the queue slot, Resume reuses compatible yt-dlp parts, and Remove clears the task’s staging folder. Untracked files left by older releases are kept.
 
-Run the test suite with `python -m unittest discover -v`. Install `pyftpdlib` to run the local FTP integration test as well.
+### FTP connections and saved credentials
+
+Use `ftp://` for plain FTP, `ftp+tls://` for explicit FTPS (default port 21), or `ftps://` for implicit FTPS (default port 990). Both FTPS modes verify the server certificate and encrypt the control and data connections. The application shares two simultaneous FTP sessions per host and port across previews and transfers. Set `ftp_connections_per_host` to `1` in the settings file for stricter servers. FTP ranges still use separate logins.
+
+Authenticated transfers use the URL credentials in memory. The queue, Copy URL, client log, saved history, and transfer manifest show the address with userinfo removed. After a restart, choose **Resume** and enter the authenticated URL for the same file and account. A scheduled authenticated transfer waits for credentials. On upgrade, the app cleans its current log and database and rewrites compatible tracked transfer manifests to preserve resumable parts. Older copies of these files, including backups, may retain previous URLs. Query strings are preserved.
+
+The default queue limit is four. The settings file accepts integers from 1 through 128 for `max_concurrent_downloads`. Invalid types use the default, and integer values outside the range are clamped to its endpoints.
+
+### Running tests
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m unittest discover -v
+```
+
+The development dependencies include the local FTP and FTPS integration server. The GitHub Actions workflow runs the suite on Windows and Linux. On Windows, a native regression test verifies cancellation of a worker and its child process. Each video starts a separate process so that stopping one transfer also stops its helpers. Worker diagnostics go to the application log.
 
 ## 🏗️ Technical Architecture
 

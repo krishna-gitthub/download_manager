@@ -284,3 +284,4 @@ class LimiterTests(unittest.TestCase):
             self.assertEqual(Path(task.final_filepath).name, "100% saved.mp4")
             self.assertEqual(task.downloaded_bytes, len(payload))
             self.assertTrue(task.transfer_parts()[0][3])
+            self.assertTrue(any("[generic]" in call.args[0] for call in task.logger.debug.call_args_list))

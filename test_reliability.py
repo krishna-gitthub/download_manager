@@ -25,12 +25,9 @@ from settings import SettingsManager
 from size_display import format_eta
 from segmented_downloader import SegmentedDownloadTask
 
-try:
-    from pyftpdlib.authorizers import DummyAuthorizer
-    from pyftpdlib.handlers import FTPHandler
-    from pyftpdlib.servers import FTPServer
-except ImportError:
-    FTPServer = None
+from pyftpdlib.authorizers import DummyAuthorizer
+from pyftpdlib.handlers import FTPHandler
+from pyftpdlib.servers import FTPServer
 
 
 def wait_for(predicate):
@@ -105,7 +102,6 @@ class ReliabilityTests(unittest.TestCase):
         self.assertEqual(format_eta(float("inf")), "N/A")
         self.assertEqual(retry_delay({"Retry-After": "13"}, 0), 13)
 
-    @unittest.skipUnless(FTPServer, "Optional FTP integration fixture requires pyftpdlib")
     def test_ftp_routes_to_segmented_transfer_and_resumes_with_hash(self):
         remote = self.root / "remote"
         remote.mkdir()

@@ -30,7 +30,8 @@ from segmented_downloader import normalize_sha256, is_library_page
 from link_preview import LinkPreview
 from settings import SettingsManager
 from logger import Logger
-from download_details_window import DownloadDetailsWindow
+from download_details_window import DownloadDetailsWindow, resume_with_credentials
+from url_privacy import public_url
 
 # ==============================================================================
 # ADD URL DIALOG CLASS
@@ -135,7 +136,7 @@ class AddUrlDialog(QDialog):
             return
         try:
             parsed = urlsplit(url)
-            valid = parsed.scheme in ("http", "https", "ftp") and parsed.hostname and not any(c.isspace() for c in url)
+            valid = parsed.scheme in ("http", "https", "ftp", "ftps", "ftp+tls") and parsed.hostname and not any(c.isspace() for c in url)
         except ValueError:
             valid = False
         if not valid:
@@ -160,7 +161,7 @@ class AddUrlDialog(QDialog):
             try:
                 result = probe(url)
             except Exception as exc:
-                signal.finished.emit(revision, None, describe_error(exc) or "Could not check this link.")
+                signal.finished.emit(revision, None, describe_error(public_url(str(exc))) or "Could not check this link.")
             else:
                 signal.finished.emit(revision, result, "")
 
@@ -268,7 +269,11 @@ class DownloadTable(QTableWidget):
             task = item.data(Qt.UserRole) if item else None
             if task:
                 location = task.final_filepath or task.dest_folder
-                lines = [f"URL: {task.url}", f"Location: {location}"]
+                lines = [f"URL: {task.display_url}", f"Location: {location}"]
+                if getattr(task, "resume_note", ""):
+                    lines.append(task.resume_note)
+                if task.needs_credentials and task.status != "Completed":
+                    lines.append("Resume to re-enter credentials.")
                 if task.status == "Error" and task.error_message:
                     lines.append(task.error_message)
                 tooltip = "<qt>" + "<br>".join(escape(line) for line in lines).replace("\n", "<br>") + "</qt>"
@@ -478,6 +483,7 @@ class IDMMainWindow(QMainWindow):
         self.table.setItem(row, 4, QTableWidgetItem("0 KB/s"))
         self.table.setItem(row, 5, QTableWidgetItem("N/A"))
         self.table.setItem(row, 6, QTableWidgetItem(task.date_added.strftime("%b %d, %Y %H:%M")))
+        task.signals.notice.connect(self.on_transfer_notice)
         task.signals.merge_progress.connect(self.on_merge_progress)
         task.signals.progress.connect(self.on_task_progress)
         task.signals.status_changed.connect(self.on_task_status_changed)
@@ -520,11 +526,16 @@ class IDMMainWindow(QMainWindow):
         bar = self.table.cellWidget(row, 3)
         return -1 if bar.maximum() == 0 else bar.value()
 
+    def on_transfer_notice(self, task, message):
+        if task in self.task_row_map:
+            self.statusBar().showMessage(f"{task.file_name or task.display_url} — {message}", 15000)
+            self.show_status_text(task)
+
     def show_status_text(self, task):
         item = self.table.item(self.task_row_map[task], 2)
         reason = task.error_message if task.status == "Error" else ""
         item.setText(f"Error — {' '.join(reason.split())}" if reason else task.status)
-        item.setToolTip(reason)
+        item.setToolTip(reason or getattr(task, "resume_note", ""))
         row = item.row()
         default_height = self.table.verticalHeader().defaultSectionSize()
         if reason:
@@ -540,7 +551,7 @@ class IDMMainWindow(QMainWindow):
         previous = self.table.item(row, 2).text()
         self.show_status_text(task)
         self.update_file_actions()
-        if status == "Merging":
+        if status == "Merging" and hasattr(task, "merge_counts"):
             self.on_merge_progress(task, *task.merge_counts)
         elif status != "Downloading":
             complete = status == "Completed"
@@ -554,7 +565,7 @@ class IDMMainWindow(QMainWindow):
     def on_task_file_info(self, task, file_name, file_size, estimated=False):
         if task in self.task_row_map:
             row = self.task_row_map[task]
-            self.table.item(row, 0).setText(file_name or task.url)
+            self.table.item(row, 0).setText(file_name or task.display_url)
             self.table.setItem(row, 1, QTableWidgetItem(format_bytes(file_size, estimated)))
             if task in self.details_windows:
                 self.details_windows[task].update_file_info(file_name, file_size, estimated)
@@ -580,7 +591,7 @@ class IDMMainWindow(QMainWindow):
         elif action in POWER_ACTIONS:
             if self.power_countdown is not None:
                 dialog = self.power_countdown
-                dialog.notice.setText(f"{task.file_name or task.url} also finished. "
+                dialog.notice.setText(f"{task.file_name or task.display_url} also finished. "
                                       f"Its {POWER_ACTIONS[action].lower()} action was skipped "
                                       "because this countdown was already running.")
                 dialog.notice.show()
@@ -632,7 +643,7 @@ class IDMMainWindow(QMainWindow):
             return
         if task.status == "Error" and error_message == task.error_message:
             self.on_task_status_changed(task, "Error")
-            QMessageBox.critical(self, "Download Error", f"{task.file_name or task.url}\n\n{error_message}")
+            QMessageBox.critical(self, "Download Error", f"{task.file_name or task.display_url}\n\n{error_message}")
 
     def single_selection(self):
         if len(self.table.selectionModel().selectedRows()) == 1:
@@ -711,7 +722,7 @@ class IDMMainWindow(QMainWindow):
         row = self.task_row_map[task]
         details.update_progress(self._displayed_progress(row), self.table.item(row, 4).text(),
                                 self.table.item(row, 5).text())
-        if task.status == "Merging":
+        if task.status == "Merging" and hasattr(task, "merge_counts"):
             self.on_merge_progress(task, *task.merge_counts)
         details.show()
         details.raise_()
@@ -725,7 +736,7 @@ class IDMMainWindow(QMainWindow):
     def resume_selected(self):
         task = self.get_selected_task()
         if task:
-            self.download_manager.resume_task(task)
+            resume_with_credentials(self, self.download_manager, task)
 
     def stop_selected(self):
         task = self.get_selected_task()
@@ -765,9 +776,9 @@ class IDMMainWindow(QMainWindow):
         if chosen == open_file or chosen == show_folder:
             self.open_output(task, chosen == show_folder)
         elif chosen == copy_url:
-            QApplication.clipboard().setText(task.url)
+            QApplication.clipboard().setText(task.display_url)
         elif chosen == resume:
-            self.download_manager.resume_task(task)
+            resume_with_credentials(self, self.download_manager, task)
         elif chosen == pause:
             self.download_manager.stop_task(task, pause_only=True)
         elif chosen == stop and task.status in stoppable:
@@ -784,7 +795,7 @@ class IDMMainWindow(QMainWindow):
         dialog = QMessageBox(self)
         dialog.setWindowTitle("Remove download")
         dialog.setTextFormat(Qt.PlainText)
-        dialog.setText(task.file_name or task.url)
+        dialog.setText(task.file_name or task.display_url)
         explanation = "Remove from list keeps the finished file. It clears this entry and its temporary download files."
         output = task.final_filepath if task.status == "Completed" else ""
         if output:
@@ -842,14 +853,14 @@ class IDMMainWindow(QMainWindow):
         text = QApplication.clipboard().text().strip()
         try:
             parsed = urlsplit(text)
-            valid = parsed.scheme in ("http", "https", "ftp") and parsed.hostname and not any(c.isspace() for c in text)
+            valid = parsed.scheme in ("http", "https", "ftp", "ftps", "ftp+tls") and parsed.hostname and not any(c.isspace() for c in text)
         except ValueError:
             valid = False
         link = text if valid else ""
         if link != self.copied_link:
             self.copied_link = link
             self.add_copied_btn.setVisible(bool(link))
-            self.add_copied_btn.setToolTip(link)
+            self.add_copied_btn.setToolTip(public_url(link))
             if link:
                 self.add_copied_btn.setText(f"Add copied link ({parsed.hostname})")
 

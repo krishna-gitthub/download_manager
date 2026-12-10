@@ -2,6 +2,8 @@ import re
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
+import requests
+
 TRANSIENT = {408, 429, 500, 502, 503, 504}
 
 
@@ -21,6 +23,12 @@ def retry_delay(headers, attempt):
     if date:
         return max(0, (date - datetime.now(timezone.utc)).total_seconds())
     return min(30, 2 ** attempt)
+
+
+class ServerCooldown(requests.HTTPError):
+    def __init__(self, response, seconds):
+        super().__init__(f"HTTP {response.status_code}. The server requested a wait of {seconds:.0f} seconds. "
+                         "Resume after that interval.", response=response)
 
 
 def describe_error(error):

@@ -50,7 +50,7 @@ class PowerCountdown(QDialog):
         self.action = action
         self.setWindowTitle("Download complete")
         layout = QVBoxLayout(self)
-        source = QLabel(task.file_name or task.url)
+        source = QLabel(task.file_name or task.display_url)
         source.setTextFormat(Qt.PlainText)
         source.setWordWrap(True)
         layout.addWidget(source)

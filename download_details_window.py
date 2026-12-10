@@ -4,7 +4,7 @@ when a download starts or is resumed.
 """
 
 from PyQt5.QtWidgets import (
-    QDialog, QVBoxLayout, QTabWidget, QWidget, QLabel, QProgressBar,
+    QInputDialog, QLineEdit, QMessageBox, QDialog, QVBoxLayout, QTabWidget, QWidget, QLabel, QProgressBar,
     QPushButton, QHBoxLayout, QSpinBox, QTableWidget, QTableWidgetItem, QHeaderView,
     QAbstractItemView, QGridLayout, QFormLayout, QComboBox, QCheckBox, QSystemTrayIcon
 )
@@ -12,6 +12,19 @@ from PyQt5.QtCore import Qt, QTimer
 import os
 from power_actions import POWER_ACTIONS, power_command
 from size_display import format_bytes
+
+def resume_with_credentials(parent, manager, task):
+    if not task.needs_credentials:
+        manager.resume_task(task)
+        return
+    url, ok = QInputDialog.getText(parent, "Credentials required",
+                                   f"Enter the authenticated URL for {task.display_url}", QLineEdit.Password)
+    if ok:
+        try:
+            manager.resume_task(task, url.strip())
+        except ValueError as exc:
+            QMessageBox.warning(parent, "Credentials required", str(exc))
+
 
 class DownloadDetailsWindow(QDialog):
     def __init__(self, task, download_manager, logger, parent=None):
@@ -191,7 +204,7 @@ class DownloadDetailsWindow(QDialog):
                 bar.setValue(100)
             elif total:
                 bar.setValue(min(100, received * 100 // total))
-        if self.task.status == "Merging":
+        if self.task.status == "Merging" and hasattr(self.task, "merge_counts"):
             self.show_merge_bytes(*self.task.merge_counts)
         else:
             self.show_downloaded_bytes()
@@ -235,8 +248,8 @@ class DownloadDetailsWindow(QDialog):
 
     def update_file_info(self, file_name, file_size, estimated=False):
         """Public method to update file info."""
-        self.filename_label.setText(file_name or self.task.url)
-        self.setWindowTitle(f"Download — {file_name or self.task.url}")
+        self.filename_label.setText(file_name or self.task.display_url)
+        self.setWindowTitle(f"Download — {file_name or self.task.display_url}")
         self.size_label.setText(f"<b>Total size:</b> {format_bytes(file_size, estimated)}")
 
     def update_progress(self, progress, speed_text, eta_str):
@@ -257,7 +270,7 @@ class DownloadDetailsWindow(QDialog):
         if self.task.status == "Downloading":
             self.download_manager.stop_task(self.task, pause_only=True)
         elif self.task.status in ("Paused", "Stopped", "Error"):
-            self.download_manager.resume_task(self.task)
+            resume_with_credentials(self, self.download_manager, self.task)
 
     def stop_download(self):
         self.download_manager.stop_task(self.task)

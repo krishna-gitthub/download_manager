@@ -79,11 +79,6 @@ class VideoDownloadTask(BaseDownloadTask):
         self._stream_sizes = {}
         self._received = {}
 
-    def start(self):
-        """Launches the download process in a separate thread."""
-        thread = threading.Thread(target=self.run_download, daemon=True)
-        thread.start()
-
     @property
     def _part_dir(self):
         return Path(self.dest_folder, ".video-" + self.task_id)
@@ -151,6 +146,7 @@ class VideoDownloadTask(BaseDownloadTask):
             'post_hooks': [self._final_file],
             'noplaylist': True,
             'logger': self.logger,
+            'noprogress': True,
             'http_headers': {'User-Agent': self.settings.user_agent},
             'hls_prefer_native': True,
             'concurrent_fragment_downloads': 4,

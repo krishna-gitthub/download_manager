@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 import json
 import hashlib
+from ftp_transfer import is_ftp, FTP_CONNECTION_LIMIT
 from disk_budget import DiskBudget
 from uuid import uuid4
 from file_metadata import inspect_response, suggested_name, publish_file
@@ -18,8 +19,9 @@ import requests
 from size_display import format_eta
 from base_task import BaseDownloadTask
 from urllib.parse import urlsplit
+from url_privacy import public_url, account_tag, has_credentials
 from http_policy import http_date
-from segment import RangeIgnored, Segment, check_file_response
+from segment import IdentityChanged, RangeIgnored, Segment, check_file_response
 
 
 def is_library_page(url):
@@ -65,11 +67,46 @@ class SegmentedDownloadTask(BaseDownloadTask):
             if self._part_dir.exists():
                 shutil.rmtree(self._part_dir)
 
+    def clean_legacy_manifest(self):
+        folder = self._part_dir
+        manifest = folder / "source.json"
+        if folder.is_symlink() or manifest.is_symlink() or not manifest.is_file():
+            return
+        try:
+            previous = json.loads(manifest.read_text(encoding="utf-8"))
+        except (UnicodeError, ValueError):
+            manifest.unlink()
+            return
+        if isinstance(previous, list) and previous and isinstance(previous[0], str) and has_credentials(previous[0]):
+            if len(previous) != 5:
+                manifest.unlink()
+                return
+            original_url = previous[0]
+            previous[0] = public_url(original_url)
+            previous.append(account_tag(original_url, self.task_id))
+            self._write_manifest(manifest, previous)
+
+    @staticmethod
+    def _write_manifest(manifest, version):
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=manifest.parent, mode="w", encoding="utf-8", delete=False) as handle:
+                temporary = Path(handle.name)
+                json.dump(version, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            temporary.replace(manifest)
+        finally:
+            if temporary:
+                temporary.unlink(missing_ok=True)
+
     def _prepare_parts(self):
         # A partial file may outlive its Python process. Verify its origin before use.
         folder = self._part_dir
         manifest = folder / "source.json"
-        version = [self.url, self._identity, self._expected_size, self.num_segments, self.file_name]
+        version = [self.display_url, self._identity, self._expected_size, self.effective_segments, self.file_name]
+        if has_credentials(self.url):
+            version.append(account_tag(self.url, self.task_id))
         if folder.exists():
             try:
                 previous = json.loads(manifest.read_text(encoding="utf-8"))
@@ -77,6 +114,8 @@ class SegmentedDownloadTask(BaseDownloadTask):
                 previous = None
             if self._identity and previous == version:
                 return
+            if isinstance(previous, list) and len(previous) >= 2 and previous[1] != self._identity:
+                self._notify_restart("The remote file validator changed. Restarting from the beginning.")
             shutil.rmtree(folder)
         folder.mkdir()
         with manifest.open("x", encoding="utf-8") as handle:
@@ -84,18 +123,27 @@ class SegmentedDownloadTask(BaseDownloadTask):
             handle.flush()
             os.fsync(handle.fileno())
 
+    def _notify_restart(self, message):
+        self.resume_note = message
+        self.logger.log(message)
+        self.signals.notice.emit(self, message)
+
     def stop(self):
         super().stop()
         self._attempt_stop.set()
 
-    def start(self):
+    def run_download(self):
         with self._run_lock:
             self._attempt_stop = threading.Event()
             if self._stop_event.is_set() or self.status in ("Paused", "Completed"):
                 return
             self._run()
 
+    # Direct file tasks also support the original synchronous entry point.
+    start = run_download
+
     def _run(self):
+        self.resume_note = ""
         monitor_done = threading.Event()
         self.update_status("Initializing")
         try:
@@ -115,17 +163,17 @@ class SegmentedDownloadTask(BaseDownloadTask):
 
             try:
                 self._download_parts()
-            except RangeIgnored:
+            except RangeIgnored as exc:
                 if self._attempt_stop.is_set():
                     return
-                self.logger.log("Server ignored the range request. Restarting as one full download.")
+                reason = "The remote file validator changed." if isinstance(exc, IdentityChanged) else "The server returned the full file to a range request."
+                self._notify_restart(f"{reason} Restarting from the beginning with one full transfer.")
                 for seg in self._segments:
                     Path(seg.temp_path).unlink(missing_ok=True)
                 # A fresh full GET supplies its own size, including after an If-Range miss.
                 self._expected_size = None
                 self.file_size = 0
                 self._etag = self._modified = None
-                self.resume_note = "Using a fresh full response after a range or validator mismatch."
                 self._segments = [self._segment(0, None)]
                 self._reserve_download_space()
                 self._download_parts()
@@ -146,7 +194,7 @@ class SegmentedDownloadTask(BaseDownloadTask):
             self.signals.finished.emit(self)
         except Exception as exc:
             if not self._attempt_stop.is_set():
-                message = f"Download failed: {exc}"
+                message = public_url(f"Download failed: {exc}")
                 self.logger.error(message)
                 self.fail(message)
 
@@ -182,10 +230,11 @@ class SegmentedDownloadTask(BaseDownloadTask):
     def _fetch_file_info(self):
         if is_library_page(self.url):
             raise ValueError("Open this ChatGPT Library link in your signed-in browser and use Download to save the file.")
-        self.logger.log(f"Fetching file info for {self.url}")
+        self.logger.log(f"Fetching file info for {self.display_url}")
         try:
             headers = {"User-Agent": self.settings.user_agent, "Accept-Encoding": "identity"}
-            with inspect_response(self.url, headers, need_name=not self._requested_name, cancel=self._attempt_stop) as r:
+            with inspect_response(self.url, headers, need_name=not self._requested_name, cancel=self._attempt_stop,
+                                  ftp_limit=getattr(self.settings, "ftp_connections_per_host", FTP_CONNECTION_LIMIT)) as r:
                 r.raise_for_status()
                 self.file_name = self._requested_name or suggested_name(r, self.url)
                 check_file_response(r, self.file_name if self._requested_name else os.path.basename(urlsplit(self.url).path))
@@ -204,7 +253,7 @@ class SegmentedDownloadTask(BaseDownloadTask):
                 self.logger.log(f"File size: {self.file_size} bytes. Name: {self.file_name}")
 
         except requests.RequestException as e:
-            self.logger.log(f"Could not get file size for {self.url}: {e}")
+            self.logger.log(f"Could not get file size for {self.display_url}: {public_url(str(e))}")
             raise IOError(f"Network error: {e}")
 
     def _segment(self, start, end):
@@ -212,10 +261,17 @@ class SegmentedDownloadTask(BaseDownloadTask):
                        self.logger, self.settings, file_size=self._expected_size, etag=self._etag,
                        budget=self._budget, limiter=self.speed_limiter, modified=self._modified)
 
+    @property
+    def effective_segments(self):
+        if is_ftp(self.url):
+            return min(self.num_segments, getattr(self.settings, "ftp_connections_per_host", FTP_CONNECTION_LIMIT))
+        return self.num_segments
+
     def _create_segments(self):
-        count = min(self.num_segments, self.file_size) if self._identity and not self._ranges_disabled else 0
-        self.resume_note = "" if count else "Full transfer. Resume requires byte ranges, a known size, and a validator or expected SHA-256."
+        count = min(self.effective_segments, self.file_size) if self._identity and not self._ranges_disabled else 0
         if count < 1:
+            note = "Full transfer. Resume requires byte ranges, a known size, and a validator or expected SHA-256."
+            self.resume_note = " ".join(filter(None, (self.resume_note, note)))
             self._segments = [self._segment(0, None)]
             return
         part_size = self.file_size // count

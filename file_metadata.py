@@ -10,8 +10,8 @@ from urllib.parse import unquote, urlsplit
 
 import requests
 import time
-from ftp_transfer import ftp_response
-from http_policy import TRANSIENT, retry_delay
+from ftp_transfer import ftp_response, is_ftp, FTP_CONNECTION_LIMIT
+from http_policy import TRANSIENT, retry_delay, ServerCooldown
 
 
 def disposition_name(header):
@@ -64,10 +64,13 @@ def suggested_name(response, original_url):
 def metadata_request(method, url, cancel=None, **kwargs):
     for attempt in range(3):
         response = method(url, **kwargs)
-        if response.status_code not in TRANSIENT or attempt == 2:
+        if response.status_code not in TRANSIENT:
             return response
         wait = retry_delay(response.headers, attempt)
-        if wait > 30:  # Surface long server cooldowns for manual retry.
+        if wait > 60:
+            response.close()
+            raise ServerCooldown(response, wait)
+        if attempt == 2:
             return response
         response.close()
         if cancel is None:
@@ -76,9 +79,9 @@ def metadata_request(method, url, cancel=None, **kwargs):
             raise requests.RequestException("Download stopped.")
 
 
-def inspect_response(url, headers, need_name=False, for_routing=False, cancel=None):
-    if urlsplit(url).scheme == "ftp":
-        return ftp_response(url, metadata=True)
+def inspect_response(url, headers, need_name=False, for_routing=False, cancel=None, ftp_limit=FTP_CONNECTION_LIMIT):
+    if is_ftp(url):
+        return ftp_response(url, metadata=True, limit=ftp_limit, cancelled=cancel.is_set if cancel else None)
     response = metadata_request(requests.head, url, cancel, headers=headers, allow_redirects=True, timeout=15)
     # Some CDNs reject HEAD or only include disposition/type on GET. Stream the
     # probe so closing it does not read a large model into memory.
@@ -91,6 +94,9 @@ def inspect_response(url, headers, need_name=False, for_routing=False, cancel=No
         return response
     try:
         probe = metadata_request(requests.get, url, cancel, headers=headers, stream=True, allow_redirects=True, timeout=15)
+    except ServerCooldown:
+        response.close()
+        raise
     except requests.RequestException:
         if refine:
             return response

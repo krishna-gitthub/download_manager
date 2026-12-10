@@ -185,7 +185,10 @@ class SegmentedTests(unittest.TestCase):
 
     def test_head_get_disagreement_restarts_cleanly(self):
         self.mode = "different_get_tag"
+        notices = []
+        self.task.signals.notice.connect(lambda _, note: notices.append(note))
         self.check_success()
+        self.assertIn("validator changed", notices[-1])
         self.assertEqual(self.requests.count(None), 1)
 
     def test_retry_statuses_and_rate_limit_message(self):
@@ -201,6 +204,7 @@ class SegmentedTests(unittest.TestCase):
         self.replies = [429]
         self.check_failure()
         self.assertIn("rate-limiting", self.task.error_message)
+        self.assertIn("120 seconds", self.task.error_message)
 
     def test_partial_resume(self):
         with patch("segmented_downloader.os.replace", side_effect=PermissionError("busy")):
@@ -216,6 +220,7 @@ class SegmentedTests(unittest.TestCase):
         self.etag = '"v2"'
         self.payload = bytes(reversed(self.payload))
         self.check_success()
+        self.assertIn("validator changed", self.task.resume_note)
 
     def test_weak_or_absent_etag_uses_one_full_response(self):
         for tag in (None, 'W/"v1"'):

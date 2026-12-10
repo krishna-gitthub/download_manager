@@ -67,6 +67,28 @@ class TransferDisplayTests(unittest.TestCase):
         self.task.signals.progress.emit(self.task, 36, 150, "00:03:12")
         self.check_view(36, "150.0 KB/s", "00:03:12")
 
+    def test_restored_credentials_prompt_from_details_and_toolbar(self):
+        self.task.needs_credentials = True
+        self.task.update_status("Stopped")
+        self.window.table.selectRow(0)
+        self.window.open_details_window(self.task)
+        supplied = "https://user:test@example.invalid/model.gguf"
+        with patch("download_details_window.QInputDialog.getText", return_value=(supplied, False)), \
+                patch.object(self.window.download_manager, "resume_task") as resume:
+            self.window.resume_selected()
+            resume.assert_not_called()
+        with patch("download_details_window.QInputDialog.getText", return_value=(supplied, True)), \
+                patch.object(self.window.download_manager, "resume_task") as resume:
+            self.window.details_windows[self.task].toggle_pause_resume()
+            resume.assert_called_once_with(self.task, supplied)
+
+    def test_restart_notice_reaches_main_queue(self):
+        notice = "The remote file validator changed. Restarting from the beginning."
+        self.task.resume_note = notice
+        self.task.signals.notice.emit(self.task, notice)
+        self.assertIn(notice, self.window.statusBar().currentMessage())
+        self.assertIn(notice, self.window.table.item(0, 2).toolTip())
+
     def test_complete_with_details_open(self):
         self.window.open_details_window(self.task)
         self.task.final_filepath = str(Path("model.gguf").resolve())

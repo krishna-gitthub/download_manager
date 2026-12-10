@@ -8,17 +8,19 @@ import sys
 import logging
 import multiprocessing
 import sqlite3
-from PyQt5.QtWidgets import QApplication, QMessageBox
-from main_window import IDMMainWindow
+
 
 # Global exception hook to capture and display any unhandled exceptions.
 def exception_hook(exctype, value, tb):
     logging.getLogger("IDMCloneLogger").error("Unhandled application error", exc_info=(exctype, value, tb))
+    from PyQt5.QtWidgets import QApplication
     window = QApplication.activeWindow()
     if window and hasattr(window, "statusBar"):
         window.statusBar().showMessage("An unexpected error occurred. See the download manager log.", 15000)
 
 def main():
+    from PyQt5.QtWidgets import QApplication, QMessageBox
+    from main_window import IDMMainWindow
     sys.excepthook = exception_hook
     app = QApplication(sys.argv)
     try:

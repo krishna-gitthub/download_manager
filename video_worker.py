@@ -1,6 +1,7 @@
 """Run yt-dlp and its external tools in an independently cancellable process."""
 import logging
 import multiprocessing
+import ntpath
 import os
 import signal
 import subprocess
@@ -8,22 +9,34 @@ import threading
 import time
 from types import SimpleNamespace
 
-from PyQt5.QtCore import Qt
+from url_privacy import public_url
+
+
+class WorkerLogHandler(logging.Handler):
+    def __init__(self, send):
+        super().__init__()
+        self.send = send
+
+    def emit(self, record):
+        self.send("log", record.levelname.lower(), public_url(self.format(record)))
 
 
 def worker_main(channel, config):
     if os.name != "nt":
         os.setsid()
+    from PyQt5.QtCore import Qt
     from video_downloader import VideoDownloadTask
     url, staging, name, resolution, agent, initial_limit = config
-    task = VideoDownloadTask(url, staging, name, None, SimpleNamespace(user_agent=agent),
-                             logging.getLogger("yt-dlp"), resolution)
-    task.speed_limiter.set_limit(initial_limit)
     send_lock = threading.Lock()
 
     def send(*event):
         with send_lock:
             channel.send(event)
+
+    worker_log = logging.Logger("yt-dlp", level=logging.DEBUG)
+    worker_log.addHandler(WorkerLogHandler(send))
+    task = VideoDownloadTask(url, staging, name, None, SimpleNamespace(user_agent=agent), worker_log, resolution)
+    task.speed_limiter.set_limit(initial_limit)
 
     def listen():
         try:
@@ -51,23 +64,34 @@ def worker_main(channel, config):
             raise IOError(task.error_message or "Video download produced no output.")
         send("finished", task.final_filepath, task.transfer_parts())
     except Exception as exc:
-        send("error", str(exc))
+        send("error", public_url(str(exc)))
     finally:
         channel.close()
 
 
-def stop_worker(process):
+def windows_kill_tree(pid):
+    import ctypes
+    directory = ctypes.create_unicode_buffer(32768)
+    length = ctypes.windll.kernel32.GetSystemDirectoryW(directory, len(directory))
+    if not 0 < length < len(directory):
+        raise OSError("Cannot locate the Windows system directory.")
+    env = os.environ.copy()
+    if "SystemRoot" not in os.environ:
+        env["SystemRoot"] = ntpath.dirname(directory.value)
+    subprocess.run([ntpath.join(directory.value, "taskkill.exe"), "/PID", str(pid), "/T", "/F"],
+                   env=env, capture_output=True, check=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
+
+
+def stop_worker(process, logger=None):
     if not process.is_alive():
         return
     if os.name == "nt":
         # Stop FFmpeg and fragment helpers as well as the Python worker.
-        utility = os.path.join(os.environ["SystemRoot"], "System32", "taskkill.exe")
         try:
-            subprocess.run([utility, "/PID", str(process.pid), "/T", "/F"],
-                           capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
-        finally:
-            if process.is_alive():
-                process.kill()
+            windows_kill_tree(process.pid)
+        except (OSError, subprocess.SubprocessError) as exc:
+            if logger and process.is_alive():
+                logger.warning(f"Could not confirm that Windows stopped the entire video process tree: {exc}")
     else:
         try:
             os.killpg(process.pid, signal.SIGKILL)
@@ -99,7 +123,10 @@ def run_worker(task, staging):
                     path, task._worker_parts = fields
                     process.join(1)
                     return path
-                if event == "info":
+                if event == "log" and fields[0] in ("debug", "info", "warning", "error", "critical"):
+                    level, message = fields
+                    getattr(task.logger, "error" if level == "critical" else level)(message)
+                elif event == "info":
                     task.file_name, task.file_size, task.size_is_estimate = fields
                     task.signals.file_info.emit(task, *fields)
                 elif event == "progress":
@@ -119,7 +146,7 @@ def run_worker(task, staging):
     finally:
         if process.pid is not None:
             try:
-                stop_worker(process)
+                stop_worker(process, task.logger)
             finally:
                 process.join(1)
                 if not process.is_alive():

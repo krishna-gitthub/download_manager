@@ -6,6 +6,7 @@ from uuid import UUID
 
 from PyQt5.QtCore import QLockFile
 from app_paths import user_file
+from url_privacy import public_url, safe_record
 
 
 def history_path():
@@ -24,11 +25,41 @@ class DownloadHistory:
             self.db = sqlite3.connect(path)
             self.db.execute("CREATE TABLE IF NOT EXISTS downloads (id TEXT PRIMARY KEY, record TEXT NOT NULL)")
             self.db.execute("CREATE TABLE IF NOT EXISTS rejected_downloads (id TEXT, record TEXT, reason TEXT)")
+            self.db.execute("PRAGMA secure_delete=ON")
+            self._clean_legacy_records()
             self.skipped = 0
             self.saved = dict(self.db.execute("SELECT id, record FROM downloads ORDER BY rowid"))
         except BaseException:
             self.close()
             raise
+
+    def _clean_legacy_records(self):
+        def clean(task_id, data):
+            if isinstance(data, bytes):
+                text = data.decode("utf-8", errors="surrogateescape")
+                sanitized = clean(task_id, text)
+                return sanitized.encode("utf-8", errors="surrogateescape")
+            if not isinstance(data, str):
+                return data
+            try:
+                raw = json.loads(data)
+            except (ValueError, RecursionError):
+                return public_url(data)
+            if isinstance(raw, dict):
+                record = safe_record(raw, task_id)
+                if record != raw:
+                    return public_url(json.dumps(record))
+            return public_url(data)
+
+        with self.db:
+            for table in ("downloads", "rejected_downloads"):
+                for row, task_id, data in self.db.execute(f"SELECT rowid, id, record FROM {table}"):
+                    safe = clean(task_id, data)
+                    if safe != data:
+                        self.db.execute(f"UPDATE {table} SET record=? WHERE rowid=?", (safe, row))
+            for row, reason in self.db.execute("SELECT rowid, reason FROM rejected_downloads"):
+                if isinstance(reason, str) and public_url(reason) != reason:
+                    self.db.execute("UPDATE rejected_downloads SET reason=? WHERE rowid=?", (public_url(reason), row))
 
     def records(self):
         for task_id, data in list(self.saved.items()):
@@ -45,13 +76,13 @@ class DownloadHistory:
 
     def reject(self, task_id, reason):
         with self.db:
-            self.db.execute("INSERT INTO rejected_downloads VALUES (?, ?, ?)", (task_id, self.saved[task_id], reason))
+            self.db.execute("INSERT INTO rejected_downloads VALUES (?, ?, ?)", (task_id, self.saved[task_id], public_url(reason)))
             self.db.execute("DELETE FROM downloads WHERE id IS ?", (task_id,))
         del self.saved[task_id]
         self.skipped += 1
 
     def save(self, records):
-        current = {key: json.dumps(value, ensure_ascii=False) for key, value in records}
+        current = {key: json.dumps(safe_record(value, key), ensure_ascii=False) for key, value in records}
         updated = [(key, value) for key, value in current.items() if self.saved.get(key) != value]
         deleted = self.saved.keys() - current.keys()
         if updated or deleted:
