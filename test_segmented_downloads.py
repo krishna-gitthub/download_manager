@@ -29,6 +29,8 @@ class SegmentedTests(unittest.TestCase):
 
             def do_HEAD(self):
                 self.send_response(200)
+                if case.mode == "modified":
+                    self.send_header("Last-Modified", "Tue, 15 Nov 1994 12:45:26 GMT")
                 if case.mode == "no_ranges":
                     self.send_header("Accept-Ranges", "none")
                 if case.etag:
@@ -41,6 +43,16 @@ class SegmentedTests(unittest.TestCase):
                 body = case.payload
                 header = self.headers.get("Range")
                 case.requests.append(header)
+                if case.mode == "retry" and case.replies:
+                    self.send_response(case.replies.pop(0))
+                    self.send_header("Retry-After", case.retry_after)
+                    self.end_headers()
+                    return
+                if case.mode == "different_get_tag" and self.headers.get("If-Match"):
+                    self.send_error(412)
+                    return
+                if case.mode == "modified" and header:
+                    case.conditions.append(self.headers.get("If-Range"))
                 if case.mode == "changed_during_transfer":
                     if self.headers.get("If-Match") != '"v2"':
                         self.send_error(412)
@@ -152,6 +164,43 @@ class SegmentedTests(unittest.TestCase):
         self.mode = "unsatisfiable"
         self.check_failure()
         self.assertFalse(self.path.exists())
+
+    def test_last_modified_or_hash_allows_tagless_resume(self):
+        for mode in ("modified", "hash"):
+            self.etag = None
+            self.mode = mode
+            self.conditions = []
+            self.states.clear()
+            self.task.expected_sha256 = hashlib.sha256(self.payload).hexdigest() if mode == "hash" else ""
+            self.task.update_status("Queued")
+            with patch("segmented_downloader.os.replace", side_effect=PermissionError("busy")):
+                self.check_failure()
+            part = next(self.task._part_dir.glob("*.part_0-255"))
+            part.write_bytes(self.payload[:80])
+            self.requests.clear()
+            self.check_success()
+            self.assertEqual(self.requests, ["bytes=80-255"])
+            if mode == "modified":
+                self.assertTrue(all(self.conditions))
+
+    def test_head_get_disagreement_restarts_cleanly(self):
+        self.mode = "different_get_tag"
+        self.check_success()
+        self.assertEqual(self.requests.count(None), 1)
+
+    def test_retry_statuses_and_rate_limit_message(self):
+        self.task.num_segments = 1
+        self.mode = "retry"
+        self.retry_after = "0"
+        self.replies = [408, 429]
+        self.check_success()
+        self.assertEqual(len(self.requests), 3)
+        self.task.update_status("Queued")
+        self.states.clear()
+        self.retry_after = "120"
+        self.replies = [429]
+        self.check_failure()
+        self.assertIn("rate-limiting", self.task.error_message)
 
     def test_partial_resume(self):
         with patch("segmented_downloader.os.replace", side_effect=PermissionError("busy")):

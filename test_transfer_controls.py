@@ -18,7 +18,7 @@ from PyQt5.QtWidgets import QApplication, QDialog, QSystemTrayIcon, QPushButton
 from power_actions import power_command
 from main_window import IDMMainWindow
 from speed_limiter import SpeedLimiter
-from video_downloader import VideoDownloadTask, MediaResponse
+from video_downloader import VideoDownloadTask
 
 
 class TransferWindowTests(unittest.TestCase):
@@ -29,6 +29,9 @@ class TransferWindowTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
+        paths = patch("app_paths.QStandardPaths.writableLocation", return_value=temp.name)
+        paths.start()
+        self.addCleanup(paths.stop)
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(temp.name)
         self.history = Path(temp.name, "history.db")
@@ -271,14 +274,13 @@ class LimiterTests(unittest.TestCase):
             self.addCleanup(server.shutdown)
             threading.Thread(target=server.serve_forever, daemon=True).start()
             url = f"http://127.0.0.1:{server.server_port}/clip.mp4"
-            task = VideoDownloadTask(url, temp, "saved", None, SimpleNamespace(user_agent="test"), Mock())
+            task = VideoDownloadTask(url, temp, "100% saved", None, SimpleNamespace(user_agent="test"), Mock())
             task.speed_limiter.set_limit(96)
             start = time.monotonic()
-            with patch.object(MediaResponse, "read", autospec=True, side_effect=MediaResponse.read) as read:
-                task.run_download()
+            task.run_download()
             self.assertEqual(task.status, "Completed", task.error_message)
-            self.assertTrue(read.called)
             self.assertGreaterEqual(time.monotonic() - start, .73)
             self.assertEqual(Path(task.final_filepath).read_bytes(), payload)
+            self.assertEqual(Path(task.final_filepath).name, "100% saved.mp4")
             self.assertEqual(task.downloaded_bytes, len(payload))
             self.assertTrue(task.transfer_parts()[0][3])

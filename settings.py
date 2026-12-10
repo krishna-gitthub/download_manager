@@ -3,10 +3,12 @@ settings.py – Manages user preferences (download directory, user-agent, etc.)
 """
 import os
 import json
+from pathlib import Path, PureWindowsPath
+from app_paths import user_file
 
 class SettingsManager:
-    def __init__(self, settings_file="idm_clone_settings.json"):
-        self.settings_file = settings_file
+    def __init__(self, settings_file=None):
+        self.settings_file = settings_file or user_file("idm_clone_settings.json")
         
         # Default values
         self.default_download_dir = os.path.join(os.path.expanduser("~"), "Downloads")
@@ -19,11 +21,21 @@ class SettingsManager:
 
     def load(self):
         if not os.path.exists(self.settings_file):
+            # Import an installation-local settings file once. Never follow the launch directory.
+            legacy = Path(__file__).with_name("idm_clone_settings.json")
+            if legacy.is_file() and Path(self.settings_file) == user_file("idm_clone_settings.json"):
+                self._read(legacy)
+                directory = PureWindowsPath(self.default_download_dir)
+                if directory.parts[-2:] == ("Downloads", "test_workspace") and not Path(directory.as_posix()).is_dir():
+                    self.default_download_dir = os.path.expanduser("~/Downloads")
             self.save() # Create settings file with defaults if it doesn't exist
             return
             
+        self._read(self.settings_file)
+
+    def _read(self, path):
         try:
-            with open(self.settings_file, "r") as f:
+            with open(path, "r") as f:
                 settings_data = json.load(f)
                 self.default_download_dir = settings_data.get("default_download_dir", self.default_download_dir)
                 self.minimize_to_tray = settings_data.get("minimize_to_tray") is True

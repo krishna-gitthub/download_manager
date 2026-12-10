@@ -62,7 +62,11 @@ def inspect_link(url, user_agent, need_name=True):
     if is_library_page(url):
         return LinkPreview("browser", "ChatGPT Library")
     parsed = urlsplit(url)
-    if is_youtube(url) or parsed.scheme == "ftp":
+    if parsed.scheme == "ftp":
+        with inspect_response(url, {}) as response:
+            length = response.headers.get("Content-Length")
+            return LinkPreview("file", suggested_name(response, url), int(length) if length is not None else None)
+    if is_youtube(url):
         return media_preview(url, user_agent)
 
     headers = {"User-Agent": user_agent, "Accept-Encoding": "identity"}
@@ -85,6 +89,9 @@ def inspect_link(url, user_agent, need_name=True):
                 return fallback
             if manifest or mime:
                 fallback = None
+    except requests.HTTPError as exc:
+        if exc.response.status_code in (408, 429):
+            raise
     except requests.RequestException:
         # An extractor may still resolve a watch page whose HTTP probe failed.
         pass

@@ -7,7 +7,7 @@ import json
 import hashlib
 from disk_budget import DiskBudget
 from uuid import uuid4
-from file_metadata import inspect_response, suggested_name
+from file_metadata import inspect_response, suggested_name, publish_file
 import shutil
 import tempfile
 import threading
@@ -15,8 +15,10 @@ import time
 from pathlib import Path
 import re
 import requests
+from size_display import format_eta
 from base_task import BaseDownloadTask
 from urllib.parse import urlsplit
+from http_policy import http_date
 from segment import RangeIgnored, Segment, check_file_response
 
 
@@ -36,6 +38,7 @@ class SegmentedDownloadTask(BaseDownloadTask):
     def __init__(self, url, dest_folder, file_name, num_segments, schedule_time, logger, settings, expected_sha256=""):
         super().__init__(url, dest_folder, file_name, schedule_time, logger, settings)
         self.expected_sha256 = normalize_sha256(expected_sha256)
+        self.resume_note = ""
         self.merge_counts = (0, 0)
         self.num_segments = num_segments
         self._requested_name = file_name
@@ -66,13 +69,13 @@ class SegmentedDownloadTask(BaseDownloadTask):
         # A partial file may outlive its Python process. Verify its origin before use.
         folder = self._part_dir
         manifest = folder / "source.json"
-        version = [self.url, self._etag, self._expected_size, self.num_segments, self.file_name]
+        version = [self.url, self._identity, self._expected_size, self.num_segments, self.file_name]
         if folder.exists():
             try:
                 previous = json.loads(manifest.read_text(encoding="utf-8"))
             except (FileNotFoundError, ValueError):
                 previous = None
-            if self._etag and previous == version:
+            if self._identity and previous == version:
                 return
             shutil.rmtree(folder)
         folder.mkdir()
@@ -118,6 +121,11 @@ class SegmentedDownloadTask(BaseDownloadTask):
                 self.logger.log("Server ignored the range request. Restarting as one full download.")
                 for seg in self._segments:
                     Path(seg.temp_path).unlink(missing_ok=True)
+                # A fresh full GET supplies its own size, including after an If-Range miss.
+                self._expected_size = None
+                self.file_size = 0
+                self._etag = self._modified = None
+                self.resume_note = "Using a fresh full response after a range or validator mismatch."
                 self._segments = [self._segment(0, None)]
                 self._reserve_download_space()
                 self._download_parts()
@@ -177,12 +185,16 @@ class SegmentedDownloadTask(BaseDownloadTask):
         self.logger.log(f"Fetching file info for {self.url}")
         try:
             headers = {"User-Agent": self.settings.user_agent, "Accept-Encoding": "identity"}
-            with inspect_response(self.url, headers, need_name=not self._requested_name) as r:
+            with inspect_response(self.url, headers, need_name=not self._requested_name, cancel=self._attempt_stop) as r:
                 r.raise_for_status()
                 self.file_name = self._requested_name or suggested_name(r, self.url)
                 check_file_response(r, self.file_name if self._requested_name else os.path.basename(urlsplit(self.url).path))
                 tag = r.headers.get("ETag", "").strip()
                 self._etag = tag if re.fullmatch(r'"[^"\s]*"', tag) else None
+                modified = r.headers.get("Last-Modified")
+                stamp, date = http_date(modified), http_date(r.headers.get("Date"))
+                self._modified = modified if (not tag and stamp and date and (date - stamp).total_seconds() >= 60) else None
+                self._identity = self._etag or self._modified or self.expected_sha256
                 self._ranges_disabled = r.headers.get("Accept-Ranges", "").strip().lower() == "none"
                 length = r.headers.get("Content-Length")
                 self._expected_size = int(length) if length is not None else None
@@ -198,10 +210,11 @@ class SegmentedDownloadTask(BaseDownloadTask):
     def _segment(self, start, end):
         return Segment(self.url, self._part_dir, self.file_name, start, end,
                        self.logger, self.settings, file_size=self._expected_size, etag=self._etag,
-                       budget=self._budget, limiter=self.speed_limiter)
+                       budget=self._budget, limiter=self.speed_limiter, modified=self._modified)
 
     def _create_segments(self):
-        count = min(self.num_segments, self.file_size) if self._etag and not self._ranges_disabled else 0
+        count = min(self.num_segments, self.file_size) if self._identity and not self._ranges_disabled else 0
+        self.resume_note = "" if count else "Full transfer. Resume requires byte ranges, a known size, and a validator or expected SHA-256."
         if count < 1:
             self._segments = [self._segment(0, None)]
             return
@@ -245,7 +258,7 @@ class SegmentedDownloadTask(BaseDownloadTask):
                     progress = int(current_total / self.file_size * 100) if self.file_size > 0 else -1
                     
                     remaining_bytes = self.file_size - current_total
-                    eta_str = time.strftime("%H:%M:%S", time.gmtime(remaining_bytes / speed)) if speed > 0 and self.file_size and remaining_bytes >= 0 else "N/A"
+                    eta_str = format_eta(remaining_bytes / speed) if speed > 0 and self.file_size and remaining_bytes >= 0 else "N/A"
 
                     self.signals.progress.emit(self, progress, speed_kbs, eta_str)
                     
@@ -329,21 +342,7 @@ class SegmentedDownloadTask(BaseDownloadTask):
 
     def _publish(self, verified_path):
         target = Path(self.dest_folder, self.file_name)
-        candidate = target
-        index = 1
-        while True:
-            try:
-                with candidate.open("xb"):
-                    pass
-                break
-            except FileExistsError:
-                candidate = target.with_name(f"{target.stem} ({index}){target.suffix}")
-                index += 1
-        try:
-            os.replace(verified_path, candidate)
-        except OSError:
-            candidate.unlink()
-            raise
+        candidate = publish_file(verified_path, target)
         self.final_filepath = str(candidate)
         self.file_name = candidate.name
         self.file_size = candidate.stat().st_size

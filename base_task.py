@@ -5,6 +5,8 @@ import datetime
 import re
 import threading
 from abc import ABC, abstractmethod
+from http_policy import describe_error
+from file_metadata import validate_filename
 from speed_limiter import SpeedLimiter
 from task_signals import TaskSignals
 
@@ -12,7 +14,7 @@ class BaseDownloadTask(ABC):
     def __init__(self, url, dest_folder, file_name, schedule_time, logger, settings):
         self.url = url
         self.dest_folder = dest_folder
-        self.file_name = file_name
+        self.file_name = validate_filename(file_name)
         self.schedule_time = schedule_time
         self.logger = logger
         self.settings = settings
@@ -42,8 +44,7 @@ class BaseDownloadTask(ABC):
 
     def fail(self, reason):
         message = re.sub(r"\x1b\[[0-9;]*m", "", str(reason)).strip()
-        if "HTTP Error 429" in message:
-            message = "The site is rate-limiting downloads. Retry later.\n\n" + message
+        message = describe_error(message)
         self.error_message = message
         self.update_status("Error")
         self.signals.error.emit(self, message)

@@ -4,6 +4,8 @@ import re
 import time
 
 import requests
+from ftp_transfer import ftp_response
+from http_policy import TRANSIENT, retry_delay
 
 
 def check_file_response(response, filename):
@@ -18,11 +20,15 @@ class RangeIgnored(Exception):
     """The server returned a full response to a range request."""
 
 
+class IdentityChanged(RangeIgnored):
+    """Start over with one independent response."""
+
+
 class Segment:
     MAX_ATTEMPTS = 10
 
     def __init__(self, url, dest_folder, file_name, start, end, logger, settings,
-                 file_size=None, etag=None, budget=None, limiter=None):
+                 file_size=None, etag=None, budget=None, limiter=None, modified=None):
         self.file_name = file_name
         self.url = url
         self.start = start
@@ -30,6 +36,7 @@ class Segment:
         self.logger = logger
         self.settings = settings
         self.etag = etag
+        self.modified = modified
         self.budget = budget
         self.limiter = limiter
         self.file_size = file_size
@@ -37,7 +44,8 @@ class Segment:
         self.downloaded = 0
         self.is_finished = False
         part_id = f"{start}-{end}" if self.ranged else "full"
-        self.temp_path = os.path.join(dest_folder, f".{file_name}.part_{part_id}")
+        leaf = f".{file_name}.part_{part_id}"
+        self.temp_path = os.path.join(dest_folder, leaf if len(leaf.encode("utf-8")) <= 255 else f".part_{part_id}")
 
     def resume_offset(self):
         if self.ranged and os.path.isfile(self.temp_path):
@@ -67,11 +75,19 @@ class Segment:
                     headers["Range"] = f"bytes={first}-{self.end}"
                 if self.etag:
                     headers["If-Match"] = self.etag
+                if self.modified and self.ranged:
+                    headers["If-Range"] = self.modified
                 try:
-                    with session.get(self.url, headers=headers, stream=True, timeout=(10, 30)) as response:
-                        if response.status_code == 412 or (self.etag and response.headers.get("ETag", self.etag) != self.etag):
-                            raise ValueError("The remote file changed. Resume to download the new version.")
+                    request = (ftp_response(self.url, headers) if self.url.lower().startswith("ftp:")
+                               else session.get(self.url, headers=headers, stream=True, timeout=(10, 30)))
+                    with request as response:
+                        if response.status_code == 412:
+                            raise IdentityChanged("The file validator changed.")
                         response.raise_for_status()
+                        tag = response.headers.get("ETag", self.etag)
+                        modified = response.headers.get("Last-Modified", self.modified)
+                        if (self.etag and tag != self.etag) or (self.modified and modified != self.modified):
+                            raise IdentityChanged("The file validator changed.")
                         check_file_response(response, self.file_name)
                         if self.ranged and response.status_code == 200:
                             raise RangeIgnored()
@@ -132,10 +148,13 @@ class Segment:
                     self.is_finished = True
                     return
                 except requests.RequestException as exc:
-                    if isinstance(exc, requests.HTTPError) and 400 <= exc.response.status_code < 500:
+                    if isinstance(exc, requests.HTTPError) and exc.response.status_code not in TRANSIENT:
                         raise
                     if attempt + 1 == self.MAX_ATTEMPTS:
                         raise
-                    deadline = time.monotonic() + min(30, 2 ** attempt)
+                    delay = retry_delay(exc.response.headers if exc.response is not None else {}, attempt)
+                    if delay > 60:
+                        raise  # Respect a long cooldown without holding a queue slot.
+                    deadline = time.monotonic() + delay
                     while not cancelled() and time.monotonic() < deadline:
                         time.sleep(0.1)

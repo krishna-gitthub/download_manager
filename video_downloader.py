@@ -4,11 +4,16 @@ Integrates with the GUI via signals and supports pause/resume/stop.
 """
 
 import os
-import time
+from pathlib import Path
+import shutil
+from uuid import uuid4
+from file_metadata import publish_file
+from video_worker import run_worker
 import threading
 import yt_dlp
 from yt_dlp.networking.common import Response
 from yt_dlp.postprocessor.common import PostProcessor
+from size_display import format_eta
 from base_task import BaseDownloadTask
 
 def video_format(resolution):
@@ -63,6 +68,9 @@ class SelectedStreamsPP(PostProcessor):
 class VideoDownloadTask(BaseDownloadTask):
     def __init__(self, url, dest_folder, file_name, schedule_time, settings, logger, resolution="Best"):
         super().__init__(url, dest_folder, file_name, schedule_time, logger, settings)
+        self.task_id = uuid4().hex
+        self._state_lock = threading.RLock()
+        self._worker_parts = None
         self.resolution = resolution
         self._requested_name = file_name
         self.file_size = None
@@ -76,8 +84,52 @@ class VideoDownloadTask(BaseDownloadTask):
         thread = threading.Thread(target=self.run_download, daemon=True)
         thread.start()
 
+    @property
+    def _part_dir(self):
+        return Path(self.dest_folder, ".video-" + self.task_id)
+
+    def discard_parts(self):
+        if self._part_dir.is_dir():
+            shutil.rmtree(self._part_dir)
+
+    def pause(self):
+        with self._state_lock:
+            if self.status == "Downloading":
+                self._stop_event.set()
+                self.update_status("Paused")
+
+    def stop(self):
+        with self._state_lock:
+            if self.status != "Completed":
+                super().stop()
+
     def run_download(self):
-        """The main download logic that runs in a background thread."""
+        if self._stop_event.is_set():
+            return
+        stage = self._part_dir
+        stage.mkdir(parents=True, exist_ok=True)
+        self._worker_parts = []
+        try:
+            result = run_worker(self, stage)
+            with self._state_lock:
+                if self._stop_event.is_set():
+                    return
+                path = Path(result)
+                if path.parent.resolve() != stage.resolve() or path.is_symlink() or not path.is_file():
+                    raise ValueError("Video output is outside this download's staging folder.")
+                output = publish_file(path, Path(self.dest_folder, path.name))
+                self._final_file(str(output))
+                self.update_status("Completed")
+                self.signals.finished.emit(self)
+            try:
+                self.discard_parts()
+            except OSError as exc:
+                self.logger.warning(f"Could not clean up video staging files: {exc}")
+        except Exception as exc:
+            if not self._stop_event.is_set():
+                self.fail(str(exc))
+
+    def _download_in_worker(self):
         if self._stop_event.is_set():
             return
         self.update_status("Initializing")
@@ -86,12 +138,14 @@ class VideoDownloadTask(BaseDownloadTask):
         # based on the merge_output_format option below.
         if self._requested_name:
             # We don't hardcode the extension here, allowing the merger to decide
-            outtmpl = os.path.join(self.dest_folder, f"{self._requested_name}.%(ext)s")
+            outtmpl = self._requested_name.replace("%", "%%") + ".%(ext)s"
         else:
-            outtmpl = os.path.join(self.dest_folder, '%(title)s.%(ext)s')
+            outtmpl = '%(title)s.%(ext)s'
 
         ydl_opts = {
+            'paths': {'home': self.dest_folder, 'temp': self.dest_folder},
             'outtmpl': outtmpl,
+            'postprocessor_hooks': [self._postprocessor_hook],
             'format': video_format(self.resolution),
             'progress_hooks': [self._progress_hook],
             'post_hooks': [self._final_file],
@@ -127,6 +181,10 @@ class VideoDownloadTask(BaseDownloadTask):
                 self.logger.error(f"An unexpected error occurred: {e}")
                 self.fail(str(e))
 
+    def _postprocessor_hook(self, event):
+        if event.get("status") == "started" and event.get("postprocessor") == "Merger":
+            self.update_status("Merging")
+
     def set_selected_streams(self, info):
         self._finished_streams.clear()
         formats = info.get('requested_formats') or [info]
@@ -141,6 +199,8 @@ class VideoDownloadTask(BaseDownloadTask):
         self._publish_total(force=True)
 
     def transfer_parts(self):
+        if self._worker_parts is not None:
+            return self._worker_parts
         return [(f"Stream {stream or '1'}", self._received.get(stream, 0), size, stream in self._finished_streams)
                 for stream, size in self._stream_sizes.copy().items()]
 
@@ -189,5 +249,5 @@ class VideoDownloadTask(BaseDownloadTask):
             progress = min(99, int(100 * self.downloaded_bytes / self.file_size))
         speed = (event.get('speed') or 0) / 1024
         eta = event.get('eta')
-        eta_str = time.strftime("%H:%M:%S", time.gmtime(eta)) if eta is not None else "N/A"
+        eta_str = format_eta(eta)
         self.signals.progress.emit(self, progress, speed, eta_str)

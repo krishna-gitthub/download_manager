@@ -7,9 +7,9 @@ A multi-threaded download manager aimed at providing IDM-like speeds and reliabi
 
 ## ✨ Features
 
-* **⚡ Segmented Downloading:** Splits files into multiple parts (default: 8) to maximize bandwidth utilization.
+* **⚡ Segmented Downloading:** Uses byte ranges for HTTP(S) and FTP files of known size. HTTP uses a strong ETag, a qualifying Last-Modified date, or an expected SHA-256. FTP uses binary SIZE/MDTM and REST, or an expected hash with SIZE and REST.
 * **🎥 Universal Video Support:** Automatically detects video URLs (YouTube, Instagram, TikTok, etc.) and downloads them using `yt-dlp` integration.
-* **⏯️ Resume Capability:** Smartly resumes interrupted downloads by verifying existing file segments.
+* **⏯️ Resume Capability:** Resumes validated ranged parts, including a one-segment range. A server that ignores ranges, or a file without a usable validator or expected hash, uses a fresh full transfer. The details window explains this fallback.
 * **🛡️ Network Resilience:** Includes auto-retry logic with exponential backoff and smart buffering to handle unstable connections.
 * **📋 Clipboard Monitor:** Enable **File → Prompt for copied links** to show an **Add copied link** button when you copy a URL. Your clipboard keeps its contents.
 
@@ -54,6 +54,12 @@ python main.py
 7. Choose **Minimize to tray** from the transfer window or the main **File** menu. The tray icon restores the manager and the transfer windows that were visible. Enable **File → Send to tray when minimized** to use the tray for the main window’s minimize button.
 8. Right-click a download row for file, clipboard, and transfer actions. Hover over the row to see its URL and download location.
 9. Choose **Delete…** to remove the entry from the list or permanently delete the completed file shown in the dialog. Removing an entry clears its temporary segments and keeps its finished file.
+
+Settings, logs, and download history are stored in the per-user IDMClone application data directory. On first launch the app imports preferences from a settings file beside the source, if present. Invalid history records are retained in the SQLite rejected_downloads table.
+
+Video jobs stage their files in a per-download folder. Pause releases the queue slot, Resume reuses compatible yt-dlp parts, and Remove clears the task’s staging folder. Untracked files left by older releases are kept.
+
+Run the test suite with `python -m unittest discover -v`. Install `pyftpdlib` to run the local FTP integration test as well.
 
 ## 🏗️ Technical Architecture
 

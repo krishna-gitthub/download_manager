@@ -9,6 +9,8 @@ from html import escape
 import sqlite3
 import threading
 from urllib.parse import urlsplit
+from http_policy import describe_error
+from file_metadata import validate_filename
 from download_history import DownloadHistory, history_path
 import subprocess
 import os
@@ -158,7 +160,7 @@ class AddUrlDialog(QDialog):
             try:
                 result = probe(url)
             except Exception as exc:
-                signal.finished.emit(revision, None, str(exc) or "Could not check this link.")
+                signal.finished.emit(revision, None, describe_error(exc) or "Could not check this link.")
             else:
                 signal.finished.emit(revision, result, "")
 
@@ -219,6 +221,12 @@ class AddUrlDialog(QDialog):
                 self.reject()
             else:
                 self.preview_label.setText("Could not open the default browser. Copy the link into your browser.")
+            return
+        try:
+            validate_filename(self.file_edit.text().strip())
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid filename", str(exc))
+            self.file_edit.setFocus()
             return
         try:
             if self.kind == "file":
@@ -296,6 +304,8 @@ class IDMMainWindow(QMainWindow):
         for task in self.download_manager.get_all_tasks():
             self.add_task_to_table(task)
         self.setup_timers()
+        if self.history.skipped:
+            self.statusBar().showMessage(f"Recovered download history. {self.history.skipped} invalid entries were saved separately in the history database.")
 
     def init_ui(self):
         self.central_widget = QWidget()
@@ -775,7 +785,7 @@ class IDMMainWindow(QMainWindow):
         dialog.setWindowTitle("Remove download")
         dialog.setTextFormat(Qt.PlainText)
         dialog.setText(task.file_name or task.url)
-        explanation = "Remove from list keeps the finished file. It clears this entry and any temporary segments."
+        explanation = "Remove from list keeps the finished file. It clears this entry and its temporary download files."
         output = task.final_filepath if task.status == "Completed" else ""
         if output:
             explanation += f"\n\nDelete file from disk also permanently deletes this file:\n{output}"

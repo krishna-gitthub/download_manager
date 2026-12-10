@@ -22,6 +22,9 @@ class TransferDisplayTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
+        paths = patch("app_paths.QStandardPaths.writableLocation", return_value=folder.name)
+        paths.start()
+        self.addCleanup(paths.stop)
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(folder.name)
         with patch("main_window.Logger"):

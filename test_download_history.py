@@ -20,6 +20,9 @@ from main_window import IDMMainWindow
 
 def run_session(action, folder, url, expected=""):
     os.chdir(folder)
+    from unittest.mock import patch
+    paths = patch("app_paths.QStandardPaths.writableLocation", return_value=folder)
+    paths.start()
     app = QApplication([])
     window = IDMMainWindow(Path(folder, "downloads.sqlite3"))
     window.show()

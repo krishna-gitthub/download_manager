@@ -10,3 +10,14 @@ def format_bytes(size, estimated=False):
             number = str(int(value)) if unit == "B" else f"{value:.2f}"
             return f"{'≈ ' if estimated else ''}{number} {unit}"
         value /= 1024
+
+
+def format_eta(seconds):
+    try:
+        if seconds is None or seconds < 0:
+            return "N/A"
+        minutes, seconds = divmod(int(seconds), 60)
+    except (OverflowError, ValueError, TypeError):
+        return "N/A"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"

@@ -85,6 +85,9 @@ class DownloadDetailsWindow(QDialog):
         self.parts.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.parts.verticalHeader().hide()
         self.parts.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.resume_note = QLabel()
+        self.resume_note.setWordWrap(True)
+        layout.addWidget(self.resume_note)
         self.parts_note = QLabel()
         layout.addWidget(self.parts_note)
         layout.addWidget(self.parts)
@@ -163,6 +166,9 @@ class DownloadDetailsWindow(QDialog):
         super().hideEvent(event)
 
     def refresh_parts(self):
+        note = getattr(self.task, "resume_note", "")
+        self.resume_note.setText(note)
+        self.resume_note.setVisible(bool(note))
         rows = self.task.transfer_parts()
         self.parts.setVisible(bool(rows))
         self.parts_note.setVisible(not rows)
