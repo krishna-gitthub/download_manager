@@ -56,9 +56,33 @@ Settings, logs, and download history are stored in the per-user IDMClone applica
 
 Video jobs stage their files in a per-download folder. Pause releases the queue slot, Resume reuses compatible yt-dlp parts, and Remove clears the task’s staging folder. Untracked files left by older releases are kept.
 
+### Batch downloads and portable job lists
+
+Open **File → Batch downloads**. Paste one URL per line or load a UTF-8 text file. **Expand ranges and remove duplicates** previews the exact URLs. For example, `https://example.org/model-0000[1-4]-of-00004.gguf` generates four shard jobs, from `00001` through `00004`. Use `[001-012]` for padded numbers, `[a-d]` or `[A-D]` for letters, and combine ranges to generate each combination. A batch accepts up to 10,000 unique URLs. Choose **Direct files** for a known shard set to skip individual type previews.
+
+**File → Export job list** saves all queue definitions and job settings in JSON, including destinations, filenames, per-file limits, checksums, media resolutions, schedules and completion actions. **Import job list** restores jobs as stopped entries and skips previously imported job IDs. Start their queue or apply a queue schedule to run them. A conflicting queue schedule gets its own imported queue. The list contains job definitions. Downloaded files, partial bytes, and URL userinfo are excluded. Signed query strings are preserved.
+
+### Queue schedules and completion actions
+
+In **Queues → Manage queues**, create a queue such as **Overnight**, set its local start and stop date/times, and choose its completion action and countdown. A new custom queue starts on hold. Select a queue in **Add URL** or **Batch downloads**. The toolbar filters the task table, and a row’s **Move to queue** menu changes its assignment.
+
+One-time schedules run while the app is open, including in the tray. A scheduled stop holds waiting jobs and interrupts active members so their compatible parts can resume. Other queues continue under the shared concurrency limit. **Queues → Start** retries unfinished members of the selected queue and honors individual future start times. When every member succeeds, the queue can request sleep, shutdown, or hibernation with a cancellable warning. Failed, paused, or credential-blocked members keep the queue unfinished.
+
+### Site grabber
+
+Open **File → Site grabber**, enter a starting page and extensions such as `pdf, jpg, png, zip`, and select a depth. Depth 0 checks the starting HTML. Depth 1 also checks pages linked directly from it. Navigation stays on the starting origin. Matching file links may point to a CDN or another host. Review or edit the discovered URLs, choose a folder and queue, then select **Add to queue**. Scans use static HTML and stop after 200 pages or 10,000 matches. Links created only by JavaScript require another source.
+
+### Adaptive ranges and shared bandwidth
+
+For validated, resumable files with multiple connections, a worker that finishes takes half of the largest unfinished range when at least 1 MiB remains there. Each worker reuses its HTTP session or FTP control connection when the server permits it. The transfer window shows the new ranges. The app saves the split boundaries before starting the helper so a restart can reuse the correct parts. A server that changes the file or declines ranges follows the existing full-transfer recovery path.
+
+Open **Queues → Global transfer limits** to set a combined KiB/s cap or a decimal MB allowance per rolling hour. **Spread the hourly allowance evenly** also paces reads across the hour. Otherwise transfers can use the available quota immediately and wait as older usage expires. A zero value disables that limit. The global policy applies alongside each file’s speed limiter.
+
+Direct HTTP(S), FTP(S), and native yt-dlp media reads share the allowance, including retries. The meter counts transfer payloads. Link previews, crawler HTML, protocol overhead and other applications are outside its scope. Streams that require an external network downloader need the global limits disabled. Local FFmpeg merging can proceed with limits enabled. Usage survives restart. An abrupt exit may conservatively retain a small allowance that was already reserved for outstanding reads.
+
 ### FTP connections and saved credentials
 
-Use `ftp://` for plain FTP, `ftp+tls://` for explicit FTPS (default port 21), or `ftps://` for implicit FTPS (default port 990). Both FTPS modes verify the server certificate and encrypt the control and data connections. The application shares two simultaneous FTP sessions per host and port across previews and transfers. Set `ftp_connections_per_host` to `1` in the settings file for stricter servers. FTP ranges still use separate logins.
+Use `ftp://` for plain FTP, `ftp+tls://` for explicit FTPS (default port 21), or `ftps://` for implicit FTPS (default port 990). Both FTPS modes verify the server certificate and encrypt the control and data connections. The application shares two simultaneous FTP sessions per host and port across previews and transfers. Set `ftp_connections_per_host` to `1` in the settings file for stricter servers. Workers reuse an FTP control login after a confirmed transfer. A rejected or interrupted range can require a new login.
 
 Authenticated transfers use the URL credentials in memory. The queue, Copy URL, client log, saved history, and transfer manifest show the address with userinfo removed. After a restart, choose **Resume** and enter the authenticated URL for the same file and account. A scheduled authenticated transfer waits for credentials. On upgrade, the app cleans its current log and database and rewrites compatible tracked transfer manifests to preserve resumable parts. Older copies of these files, including backups, may retain previous URLs. Query strings are preserved.
 

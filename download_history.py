@@ -1,4 +1,6 @@
-"""User-local download history. Only the GUI thread opens or writes the database."""
+"""GUI-owned job history with a separate connection for metered byte reservations."""
+from contextlib import closing
+import time
 import json
 import sqlite3
 from pathlib import Path
@@ -17,6 +19,7 @@ class DownloadHistory:
     def __init__(self, path):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path.resolve()
         self.lock = QLockFile(str(path) + ".lock")
         self.lock.setStaleLockTime(0)
         if not self.lock.tryLock():
@@ -27,11 +30,26 @@ class DownloadHistory:
             self.db.execute("CREATE TABLE IF NOT EXISTS rejected_downloads (id TEXT, record TEXT, reason TEXT)")
             self.db.execute("PRAGMA secure_delete=ON")
             self._clean_legacy_records()
+            self.db.execute("CREATE TABLE IF NOT EXISTS manager_state (id INTEGER PRIMARY KEY, data TEXT NOT NULL)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS quota_usage (second INTEGER PRIMARY KEY, bytes INTEGER NOT NULL)")
+            row = self.db.execute("SELECT data FROM manager_state WHERE id=1").fetchone()
+            self.state_json = row[0] if row else "{}"
             self.skipped = 0
             self.saved = dict(self.db.execute("SELECT id, record FROM downloads ORDER BY rowid"))
         except BaseException:
             self.close()
             raise
+
+    def quota_samples(self):
+        return self.db.execute("SELECT second, bytes FROM quota_usage WHERE second > ? ORDER BY second",
+                               (time.time() - 3600,)).fetchall()
+
+    def write_quota(self, samples):
+        # Workers never touch the GUI's SQLite connection. A grant is durable
+        # before a metered read, including if the process dies between checkpoints.
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.executemany("INSERT OR REPLACE INTO quota_usage VALUES (?, ?)", samples)
+            db.execute("DELETE FROM quota_usage WHERE second <= ?", (time.time() - 3600,))
 
     def _clean_legacy_records(self):
         def clean(task_id, data):
@@ -81,18 +99,22 @@ class DownloadHistory:
         del self.saved[task_id]
         self.skipped += 1
 
-    def save(self, records):
+    def save(self, records, state=None):
         current = {key: json.dumps(safe_record(value, key), ensure_ascii=False) for key, value in records}
         updated = [(key, value) for key, value in current.items() if self.saved.get(key) != value]
         deleted = self.saved.keys() - current.keys()
-        if updated or deleted:
+        state_json = self.state_json if state is None else json.dumps(state)
+        if updated or deleted or state_json != self.state_json:
             with self.db:
                 self.db.executemany(
                     "INSERT INTO downloads VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET record=excluded.record",
                     updated,
                 )
+                if state_json != self.state_json:
+                    self.db.execute("INSERT OR REPLACE INTO manager_state VALUES (1,?)", (state_json,))
                 self.db.executemany("DELETE FROM downloads WHERE id=?", [(key,) for key in deleted])
             self.saved = current
+            self.state_json = state_json
 
     def close(self):
         if getattr(self, "db", None) is not None:

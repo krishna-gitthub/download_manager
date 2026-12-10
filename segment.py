@@ -2,9 +2,13 @@
 import os
 import re
 import time
+import threading
+from contextlib import nullcontext
+from bandwidth import paced_read
 
 import requests
-from ftp_transfer import ftp_response, is_ftp, FTP_CONNECTION_LIMIT
+from urllib3.exceptions import HTTPError as TransportError
+from ftp_transfer import FTPWorkerSession, is_ftp, FTP_CONNECTION_LIMIT
 from http_policy import TRANSIENT, retry_delay, ServerCooldown
 
 
@@ -28,11 +32,13 @@ class Segment:
     MAX_ATTEMPTS = 10
 
     def __init__(self, url, dest_folder, file_name, start, end, logger, settings,
-                 file_size=None, etag=None, budget=None, limiter=None, modified=None):
+                 file_size=None, etag=None, budget=None, limiter=None, modified=None, bandwidth=None):
         self.file_name = file_name
         self.url = url
         self.start = start
-        self.end = end
+        self.end = self.original_end = end
+        self.bounds = threading.Lock()
+        self.bandwidth = bandwidth
         self.logger = logger
         self.settings = settings
         self.etag = etag
@@ -54,16 +60,23 @@ class Segment:
                 return size
         return 0
 
-    def download(self, stop_event, pause_event, abort_event=None):
+    def download(self, stop_event, pause_event, abort_event=None, session=None):
         def cancelled():
             return stop_event.is_set() or (abort_event is not None and abort_event.is_set())
 
-        expected = self.end - self.start + 1 if self.ranged else self.file_size
-        with requests.Session() as session:
+        if session is None:
+            scope = (FTPWorkerSession(self.url, getattr(self.settings, "ftp_connections_per_host", FTP_CONNECTION_LIMIT), cancelled)
+                     if is_ftp(self.url) else requests.Session())
+        else:
+            scope = nullcontext(session)
+        with scope as session:
             for attempt in range(self.MAX_ATTEMPTS):
                 if cancelled():
                     return
-                offset = self.resume_offset()
+                with self.bounds:
+                    request_end = self.end
+                    expected = request_end - self.start + 1 if self.ranged else self.file_size
+                    offset = self.resume_offset()
                 if self.ranged and offset == expected:
                     self.downloaded = offset
                     self.is_finished = True
@@ -72,15 +85,13 @@ class Segment:
                 headers = {"User-Agent": self.settings.user_agent, "Accept-Encoding": "identity"}
                 first = self.start + offset
                 if self.ranged:
-                    headers["Range"] = f"bytes={first}-{self.end}"
+                    headers["Range"] = f"bytes={first}-{request_end}"
                 if self.etag:
                     headers["If-Match"] = self.etag
                 if self.modified and self.ranged:
                     headers["If-Range"] = self.modified
                 try:
-                    request = (ftp_response(self.url, headers, cancelled=cancelled,
-                                            limit=getattr(self.settings, "ftp_connections_per_host", FTP_CONNECTION_LIMIT))
-                               if is_ftp(self.url)
+                    request = (session.response(headers) if isinstance(session, FTPWorkerSession)
                                else session.get(self.url, headers=headers, stream=True, timeout=(10, 30)))
                     with request as response:
                         if response.status_code == 412:
@@ -100,7 +111,7 @@ class Segment:
                             if response.status_code != 206 or not match:
                                 raise ValueError("Missing or invalid Content-Range")
                             start, end, total = map(int, match.groups())
-                            if (start, end) != (first, self.end) or total <= end or (self.file_size is not None and total != self.file_size):
+                            if (start, end) != (first, request_end) or total <= end or (self.file_size is not None and total != self.file_size):
                                 raise ValueError("Server returned a different byte range or file size")
                         elif response.status_code != 200:
                             raise ValueError(f"Expected a full response, received HTTP {response.status_code}")
@@ -120,7 +131,7 @@ class Segment:
                                 # A retry of a full response starts after truncating its old part.
                                 self.budget.reserve(limit, "Downloading")
                             read_size = self.limiter.block_size(128 * 1024) if self.limiter else 128 * 1024
-                            for chunk in response.iter_content(chunk_size=read_size):
+                            for chunk in self._chunks(response, read_size, limit, cancelled):
                                 while not pause_event.is_set() and not cancelled():
                                     time.sleep(0.1)
                                 if cancelled():
@@ -140,12 +151,21 @@ class Segment:
                                             self.budget.reserve(size, "Downloading")
                                         else:
                                             self.budget.before_write("Downloading")
-                                    part.write(memoryview(chunk)[pos:pos + size])
-                                    if self.budget:
-                                        self.budget.written(size)
+                                    with self.bounds:
+                                        if self.ranged:
+                                            size = min(size, self.end - self.start + 1 - self.downloaded)
+                                        if size:
+                                            part.write(memoryview(chunk)[pos:pos + size])
+                                            if self.budget:
+                                                self.budget.written(size)
+                                            self.downloaded += size
+                                    if not size:
+                                        break
                                     pos += size
-                                    self.downloaded += size
-                        if limit is not None and self.downloaded != limit:
+                                if self.ranged and self.end < request_end and self.start + self.downloaded > self.end:
+                                    break
+                        target = self.end - self.start + 1 if self.ranged else limit
+                        if target is not None and self.downloaded != target:
                             raise requests.ConnectionError("Transfer ended before the expected byte count")
                     self.is_finished = True
                     return
@@ -160,3 +180,37 @@ class Segment:
                     deadline = time.monotonic() + delay
                     while not cancelled() and time.monotonic() < deadline:
                         time.sleep(0.1)
+
+    def _chunks(self, response, size, limit, cancelled):
+        if self.bandwidth is None:
+            yield from response.iter_content(chunk_size=size)
+            return
+        ftp = is_ftp(self.url)
+        def read(count):
+            if ftp:
+                return response.data.recv(count)
+            try:
+                # Keep one response stream alive across variable-sized grants,
+                # including when the server uses HTTP chunked framing.
+                return response.raw.read(count, decode_content=False)
+            except TransportError as exc:
+                raise requests.ConnectionError(str(exc)) from exc
+
+        while limit is None or self.downloaded < limit:
+            wanted = size if limit is None else min(size, limit - self.downloaded)
+            try:
+                data = paced_read(read, wanted, self.bandwidth, cancelled)
+            except InterruptedError:
+                if cancelled():
+                    return
+                raise
+            if not data:
+                break
+            yield data
+        if (not ftp and not cancelled() and limit is not None and "Content-Length" not in response.headers
+                and not response.raw.closed):
+            extra = paced_read(read, 1, self.bandwidth, cancelled)
+            if extra:
+                yield extra  # Let the caller reject a response that overran its promised range.
+        if ftp and response.at_eof and not cancelled():
+            response.finish_data()

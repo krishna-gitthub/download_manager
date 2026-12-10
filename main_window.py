@@ -32,6 +32,10 @@ from settings import SettingsManager
 from logger import Logger
 from download_details_window import DownloadDetailsWindow, resume_with_credentials
 from url_privacy import public_url
+from batch_jobs import MAIN_QUEUE
+from organization_dialogs import BatchDialog, QueueDialog, LimitsDialog
+from types import SimpleNamespace
+import json
 
 # ==============================================================================
 # ADD URL DIALOG CLASS
@@ -41,7 +45,7 @@ class LinkCheck(QObject):
 
 
 class AddUrlDialog(QDialog):
-    def __init__(self, default_folder, preview_url, prefill_url=""):
+    def __init__(self, default_folder, preview_url, prefill_url="", queues=(MAIN_QUEUE,), selected=MAIN_QUEUE):
         super().__init__()
         self.setWindowTitle("Add New Download")
         self.preview_url = preview_url
@@ -58,6 +62,8 @@ class AddUrlDialog(QDialog):
         self.kind = None
         self.default_folder = default_folder
         self.init_ui(prefill_url)
+        self.queue_combo.addItems(queues)
+        self.queue_combo.setCurrentText(selected)
 
     def init_ui(self, prefill_url):
         self.resize(450, 300)
@@ -78,6 +84,11 @@ class AddUrlDialog(QDialog):
         folder_layout.addWidget(self.folder_edit)
         folder_layout.addWidget(browse_btn)
         layout.addLayout(folder_layout)
+        queue_row = QHBoxLayout()
+        queue_row.addWidget(QLabel("Queue"))
+        self.queue_combo = QComboBox()
+        queue_row.addWidget(self.queue_combo)
+        layout.addLayout(queue_row)
         layout.addWidget(QLabel("Custom File Name (optional):"))
         self.file_edit = QLineEdit()
         layout.addWidget(self.file_edit)
@@ -249,6 +260,7 @@ class AddUrlDialog(QDialog):
             schedule_dt = None
         return {
             "url": self.url_edit.text().strip(),
+            "queue": self.queue_combo.currentText(),
             "dest_folder": self.folder_edit.text().strip(),
             "file_name": self.file_edit.text().strip(),
             "segments": self.segments_spin.value(),
@@ -318,11 +330,11 @@ class IDMMainWindow(QMainWindow):
         self.layout = QVBoxLayout(self.central_widget)
         self.create_menu_bar()
         self.create_toolbar()
-        self.table = DownloadTable(0, 7)
+        self.table = DownloadTable(0, 8)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.show_row_menu)
         self.table.setHorizontalHeaderLabels([
-            "File Name", "Size", "Status", "Progress", "Speed", "Time Left", "Date Added"
+            "File Name", "Size", "Status", "Progress", "Speed", "Time Left", "Date Added", "Queue"
         ])
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.verticalHeader().setVisible(False)
@@ -337,6 +349,15 @@ class IDMMainWindow(QMainWindow):
         menubar = self.menuBar()
         tasks_menu = menubar.addMenu("Tasks")
         file_menu = menubar.addMenu("File")
+        queues = menubar.addMenu("Queues")
+        queues.addAction("Manage queues…", self.manage_queues)
+        self.queue_start_action = queues.addAction("Start selected queue", lambda: self.set_queue_running(True))
+        self.queue_stop_action = queues.addAction("Stop selected queue", lambda: self.set_queue_running(False))
+        queues.addAction("Global transfer limits…", self.edit_limits)
+        file_menu.addAction("Batch downloads…", lambda: self.batch_dialog(False))
+        file_menu.addAction("Site grabber…", lambda: self.batch_dialog(True))
+        file_menu.addAction("Import job list…", self.import_job_list)
+        file_menu.addAction("Export job list…", self.export_job_list)
         help_menu = menubar.addMenu("Help")
         actions = {
             "Add URL...": (tasks_menu, self.add_url_dialog), "Resume": (tasks_menu, self.resume_selected),
@@ -430,10 +451,20 @@ class IDMMainWindow(QMainWindow):
             toolbar.addAction(action)
 
         toolbar.addSeparator()
+        toolbar.addWidget(QLabel(" Queue "))
+        self.queue_filter = QComboBox()
+        self.refresh_queue_filter()
+        self.queue_filter.currentIndexChanged.connect(self.filter_rows)
+        toolbar.addWidget(self.queue_filter)
+        toolbar.addAction("Batch…", lambda: self.batch_dialog(False))
+        toolbar.addSeparator()
         toolbar.addAction(self.open_action)
         toolbar.addAction(self.folder_action)
 
     def setup_timers(self):
+        self.budget_status = QLabel()
+        self.budget_status.setToolTip("Shared transfer limits")
+        self.statusBar().addPermanentWidget(self.budget_status)
         self.copied_link = ""
         self.add_copied_btn = QPushButton("Add copied link")
         self.statusBar().addPermanentWidget(self.add_copied_btn)
@@ -445,8 +476,8 @@ class IDMMainWindow(QMainWindow):
         if self.settings.prompt_for_copied_links:
             self.clipboard_timer.start()
         self.schedule_timer = QTimer(self)
-        self.schedule_timer.timeout.connect(self.download_manager.check_scheduled_downloads)
-        self.schedule_timer.start(5000)
+        self.schedule_timer.timeout.connect(self.poll_queues)
+        self.schedule_timer.start(1000)
         self.history_timer = QTimer(self)
         self.history_timer.timeout.connect(self.save_history)
         self.history_timer.start(2000)
@@ -470,6 +501,8 @@ class IDMMainWindow(QMainWindow):
         name_item = QTableWidgetItem()
         name_item.setData(Qt.UserRole, task)
         self.table.setItem(row, 0, name_item)
+        self.table.setItem(row, 7, QTableWidgetItem(task.queue_name))
+        self.table.setRowHidden(row, bool(self.queue_filter.currentData() and task.queue_name != self.selected_queue()))
         self.table.setItem(row, 2, QTableWidgetItem(task.status))
         self.show_status_text(task)
         progress_bar = QProgressBar()
@@ -589,22 +622,25 @@ class IDMMainWindow(QMainWindow):
         elif action in ("folder", "open") and task.final_filepath:
             self.open_output(task, action == "folder")
         elif action in POWER_ACTIONS:
-            if self.power_countdown is not None:
-                dialog = self.power_countdown
-                dialog.notice.setText(f"{task.file_name or task.display_url} also finished. "
-                                      f"Its {POWER_ACTIONS[action].lower()} action was skipped "
-                                      "because this countdown was already running.")
-                dialog.notice.show()
-                dialog.raise_()
-                return
-            dialog = PowerCountdown(task, action)
-            self.power_countdown = dialog
-            dialog.expired.connect(self.run_power_action)
-            dialog.finished.connect(self.clear_power_countdown)
-            dialog.show()
+            self.show_power_countdown(task, action)
+
+    def show_power_countdown(self, task, action):
+        if self.power_countdown is not None:
+            dialog = self.power_countdown
+            dialog.notice.setText(f"{task.file_name or task.display_url} also finished. "
+                                  f"Its {POWER_ACTIONS[action].lower()} action was skipped "
+                                  "because this countdown was already running.")
+            dialog.notice.show()
             dialog.raise_()
-            dialog.activateWindow()
-            QApplication.alert(dialog)
+            return
+        dialog = PowerCountdown(task, action)
+        self.power_countdown = dialog
+        dialog.expired.connect(self.run_power_action)
+        dialog.finished.connect(self.clear_power_countdown)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        QApplication.alert(dialog)
 
     def clear_power_countdown(self):
         dialog = self.power_countdown
@@ -613,7 +649,12 @@ class IDMMainWindow(QMainWindow):
             dialog.deleteLater()
 
     def run_power_action(self, task, action):
-        if self._closing or task not in self.task_row_map or task.status != "Completed":
+        if self._closing:
+            return
+        if hasattr(task, "queue_revision"):
+            if not self.download_manager.queue_still_complete(task.file_name, task.queue_revision):
+                return
+        elif task not in self.task_row_map or task.status != "Completed":
             return
         if not self.save_history():
             QMessageBox.warning(self, "Power action cancelled", self.statusBar().currentMessage())
@@ -698,7 +739,8 @@ class IDMMainWindow(QMainWindow):
     def add_url_dialog(self, prefill_url=""):
         if not isinstance(prefill_url, str):
             prefill_url = ""
-        dialog = AddUrlDialog(self.settings.default_download_dir, self.download_manager.preview_url, prefill_url)
+        dialog = AddUrlDialog(self.settings.default_download_dir, self.download_manager.preview_url, prefill_url,
+                              self.download_manager.queues, self.selected_queue())
         if dialog.exec_() == QDialog.Accepted:
             info = dialog.get_info()
             try:
@@ -706,7 +748,7 @@ class IDMMainWindow(QMainWindow):
                     info['url'], info['dest_folder'], info['file_name'],
                     info['segments'], info['schedule_time'], resolution=info['resolution'],
                     on_created=self.show_new_download, expected_sha256=info["expected_sha256"],
-                    download_kind=info["download_kind"],
+                    download_kind=info["download_kind"], queue=info.get("queue", self.selected_queue()),
                 )
             except (OSError, sqlite3.Error, ValueError) as exc:
                 QMessageBox.critical(self, "Could not add download", str(exc))
@@ -769,12 +811,22 @@ class IDMMainWindow(QMainWindow):
         menu.addSeparator()
         delete = menu.addAction("Delete…")
 
+        destinations = {}
+        others = [name for name in self.download_manager.queues if name != task.queue_name]
+        if others:
+            move = menu.addMenu("Move to queue")
+        for name in others:
+            action = move.addAction(name)
+            destinations[action] = name
         chosen = menu.exec_(self.table.viewport().mapToGlobal(pos))
         menu.deleteLater()
         if chosen is None or task not in self.task_row_map:
             return
         if chosen == open_file or chosen == show_folder:
             self.open_output(task, chosen == show_folder)
+        elif chosen in destinations:
+            self.download_manager.move_task(task, destinations[chosen])
+            self.filter_rows()
         elif chosen == copy_url:
             QApplication.clipboard().setText(task.display_url)
         elif chosen == resume:
@@ -872,6 +924,102 @@ class IDMMainWindow(QMainWindow):
         if self.settings.prompt_for_copied_links and self.copied_link:
             self.add_copied_btn.hide()
             self.add_url_dialog(prefill_url=self.copied_link)
+
+    def selected_queue(self):
+        return self.queue_filter.currentData() or MAIN_QUEUE
+
+    def refresh_queue_filter(self):
+        selected = self.queue_filter.currentData()
+        self.queue_filter.blockSignals(True)
+        self.queue_filter.clear()
+        self.queue_filter.addItem("All queues", None)
+        for name in self.download_manager.queues:
+            self.queue_filter.addItem(name, name)
+        self.queue_filter.setCurrentIndex(max(0, self.queue_filter.findData(selected)))
+        self.queue_filter.blockSignals(False)
+        self.filter_rows()
+
+    def filter_rows(self):
+        self.queue_start_action.setText(f"Start {self.selected_queue()}")
+        self.queue_stop_action.setText(f"Stop {self.selected_queue()}")
+        name = self.queue_filter.currentData()
+        for task, row in self.task_row_map.items():
+            self.table.item(row, 7).setText(task.queue_name)
+            self.table.setRowHidden(row, bool(name and task.queue_name != name))
+
+    def manage_queues(self):
+        dialog = QueueDialog(self)
+        dialog.exec_()
+        self.refresh_queue_filter()
+        self.queue_filter.setCurrentIndex(max(0, self.queue_filter.findData(dialog.names.currentText())))
+
+    def set_queue_running(self, running):
+        name = self.selected_queue()
+        try:
+            self.download_manager.run_queue(name, running)
+        except (sqlite3.Error, OSError) as exc:
+            QMessageBox.warning(self, "Could not save queue state", str(exc))
+            return
+        self.statusBar().showMessage(f"{name} {'started' if running else 'stopped'}.", 5000)
+
+    def poll_queues(self):
+        self.download_manager.check_scheduled_downloads()
+        budget = self.download_manager.bandwidth
+        text = []
+        if budget.rate:
+            text.append(f"{budget.rate:,} KiB/s global cap")
+        if budget.quota:
+            samples = budget.snapshot()["samples"]
+            used = sum(n for _, n in samples)
+            if used >= budget.quota * 1000000:
+                text.append("Hourly quota reached · waiting for allowance")
+            else:
+                text.append(f"{used / 1000000:.2f} / {budget.quota:,} MB this hour")
+        self.budget_status.setText("  ·  ".join(text))
+        if self.power_countdown:
+            source = self.power_countdown.task
+            if hasattr(source, "queue_revision") and not self.download_manager.queue_still_complete(source.file_name, source.queue_revision):
+                self.power_countdown.reject()
+        for name, revision, action, delay in self.download_manager.queue_actions():
+            source = SimpleNamespace(file_name=name, completion_delay=delay, queue_revision=revision)
+            self.show_power_countdown(source, action)
+
+    def edit_limits(self):
+        dialog = LimitsDialog(self)
+        if dialog.exec_() == QDialog.Accepted:
+            self.download_manager.bandwidth.configure(dialog.rate.value(), dialog.quota.value(), dialog.spread.isChecked())
+            self.save_history()
+
+    def batch_dialog(self, site):
+        dialog = BatchDialog(self, site)
+        if dialog.exec_() == QDialog.Accepted:
+            try:
+                tasks = self.download_manager.add_jobs(dialog.jobs, on_created=self.add_task_to_table)
+                self.statusBar().showMessage(f"Added {len(tasks)} downloads.", 8000)
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                QMessageBox.warning(self, "Could not add batch", str(exc))
+
+    def import_job_list(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Import job list", "", "Download job lists (*.json)")
+        if path:
+            try:
+                with open(path, encoding="utf-8-sig") as stream:
+                    tasks = self.download_manager.import_jobs(json.load(stream))
+                for t in tasks:
+                    self.add_task_to_table(t)
+                self.refresh_queue_filter()
+                self.statusBar().showMessage(f"Imported {len(tasks)} new jobs. Start their queue to download.", 10000)
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                QMessageBox.warning(self, "Could not import job list", str(exc))
+
+    def export_job_list(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Export all jobs and queues", "download-jobs.json", "Download job lists (*.json)")
+        if path:
+            try:
+                self.download_manager.export_jobs(path)
+                self.statusBar().showMessage(f"Exported {len(self.download_manager.tasks)} jobs.", 6000)
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(self, "Could not export job list", str(exc))
 
     def about_dialog(self):
         QMessageBox.information(self, "About IDM Clone",

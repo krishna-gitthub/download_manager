@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 import json
 import hashlib
-from ftp_transfer import is_ftp, FTP_CONNECTION_LIMIT
+from ftp_transfer import is_ftp, FTP_CONNECTION_LIMIT, FTPWorkerSession
 from disk_budget import DiskBudget
 from uuid import uuid4
 from file_metadata import inspect_response, suggested_name, publish_file
@@ -153,6 +153,7 @@ class SegmentedDownloadTask(BaseDownloadTask):
             self._prepare_parts()
             self._budget = DiskBudget(self.dest_folder)
             self._create_segments()
+            self._restore_ranges()
             # A full-response part cannot be resumed, including one left by a range fallback.
             Path(self._segment(0, None).temp_path).unlink(missing_ok=True)
             self._reserve_download_space()
@@ -216,16 +217,77 @@ class SegmentedDownloadTask(BaseDownloadTask):
         else:
             self._budget.reserve(required, "Downloading")
 
+    def _restore_ranges(self):
+        layout = self._part_dir / "ranges.json"
+        if len(self._segments) < 2 or not layout.is_file():
+            return
+        try:
+            rows = json.loads(layout.read_text(encoding="utf-8"))
+            segments = []
+            offset = 0
+            for start, end, original_end in rows:
+                if (any(type(n) is not int for n in (start, end, original_end))
+                        or start != offset or not start <= end <= original_end < self.file_size):
+                    raise ValueError("Invalid range layout")
+                seg = self._segment(start, original_end)
+                seg.end = end
+                segments.append(seg)
+                offset = end + 1
+            if offset == self.file_size:
+                self._segments = segments
+        except (ValueError, TypeError):
+            pass  # The static layout can still use any matching prefix parts.
+
     def _download_parts(self):
         abort = threading.Event()
-        with ThreadPoolExecutor(max_workers=len(self._segments)) as pool:
-            futures = [pool.submit(seg.download, self._attempt_stop, self._pause_event, abort)
-                       for seg in self._segments]
+        workers = min(len(self._segments), self.effective_segments)
+        pending = list(reversed(self._segments))
+        working = set()
+        lock = threading.Lock()
+
+        def take_work(previous):
+            with lock:
+                working.discard(previous)
+                if self._attempt_stop.is_set() or abort.is_set():
+                    return None
+                if pending:
+                    part = pending.pop()
+                elif workers > 1 and working:
+                    donor = max(working, key=lambda s: s.end - s.start + 1 - s.downloaded)
+                    with donor.bounds:
+                        remaining = donor.end - donor.start + 1 - donor.downloaded
+                        if remaining < 1024 * 1024:
+                            return None
+                        middle = donor.end + 1 - remaining // 2
+                        part = self._segment(middle, donor.end)
+                        segments = sorted([*self._segments, part], key=lambda s: s.start)
+                        rows = [[s.start, middle - 1 if s is donor else s.end, s.original_end] for s in segments]
+                        self._write_manifest(self._part_dir / "ranges.json", rows)
+                        donor.end = middle - 1
+                        self._segments = segments
+                else:
+                    return None
+                working.add(part)
+                return part
+
+        def worker():
             try:
-                for future in as_completed(futures):
-                    future.result()
-            finally:
+                cancelled = lambda: self._attempt_stop.is_set() or abort.is_set()
+                session = (FTPWorkerSession(self.url, getattr(self.settings, "ftp_connections_per_host", FTP_CONNECTION_LIMIT), cancelled)
+                           if is_ftp(self.url) else requests.Session())
+                with session:
+                    part = take_work(None)
+                    while part is not None:
+                        part.download(self._attempt_stop, self._pause_event, abort, session)
+                        part = take_work(part)
+            except BaseException:
                 abort.set()
+                raise
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(worker) for _ in range(workers)]
+            for future in as_completed(futures):
+                future.result()
 
     def _fetch_file_info(self):
         if is_library_page(self.url):
@@ -259,7 +321,7 @@ class SegmentedDownloadTask(BaseDownloadTask):
     def _segment(self, start, end):
         return Segment(self.url, self._part_dir, self.file_name, start, end,
                        self.logger, self.settings, file_size=self._expected_size, etag=self._etag,
-                       budget=self._budget, limiter=self.speed_limiter, modified=self._modified)
+                       budget=self._budget, limiter=self.speed_limiter, modified=self._modified, bandwidth=self.bandwidth)
 
     @property
     def effective_segments(self):

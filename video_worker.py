@@ -9,6 +9,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+from bandwidth import WorkerBudget, serve_budget
 from url_privacy import public_url
 
 
@@ -21,7 +22,7 @@ class WorkerLogHandler(logging.Handler):
         self.send("log", record.levelname.lower(), public_url(self.format(record)))
 
 
-def worker_main(channel, config):
+def worker_main(channel, config, meter=None):
     if os.name != "nt":
         os.setsid()
     from PyQt5.QtCore import Qt
@@ -36,6 +37,8 @@ def worker_main(channel, config):
     worker_log = logging.Logger("yt-dlp", level=logging.DEBUG)
     worker_log.addHandler(WorkerLogHandler(send))
     task = VideoDownloadTask(url, staging, name, None, SimpleNamespace(user_agent=agent), worker_log, resolution)
+    if meter is not None:
+        task.bandwidth = WorkerBudget(meter)
     task.speed_limiter.set_limit(initial_limit)
 
     def listen():
@@ -67,6 +70,8 @@ def worker_main(channel, config):
         send("error", public_url(str(exc)))
     finally:
         channel.close()
+        if meter is not None:
+            meter.close()
 
 
 def windows_kill_tree(pid):
@@ -107,11 +112,18 @@ def run_worker(task, staging):
     parent, child = context.Pipe()
     limit = task.speed_limiter.kib_per_second
     config = (task.url, str(staging), task._requested_name, task.resolution, task.settings.user_agent, limit)
-    process = context.Process(target=worker_main, args=(child, config))
+    meter, remote = context.Pipe() if task.bandwidth is not None else (None, None)
+    meter_done, external = threading.Event(), threading.Event()
+    process = context.Process(target=worker_main, args=(child, config, remote))
     try:
         process.start()
         child.close()
+        if remote is not None:
+            remote.close()
+            threading.Thread(target=serve_budget, args=(meter, task.bandwidth, meter_done, external), daemon=True).start()
         while not task._stop_event.is_set():
+            if external.is_set() and task.bandwidth.enabled:
+                raise IOError("Global limits are active. This stream requires an external network downloader.")
             if parent.poll(0.1):
                 try:
                     event, *fields = parent.recv()
@@ -144,6 +156,11 @@ def run_worker(task, staging):
         if not task._stop_event.is_set():
             raise IOError("Video worker exited before publishing its output.")
     finally:
+        meter_done.set()
+        if remote is not None:
+            remote.close()
+            if process.pid is None:
+                meter.close()
         if process.pid is not None:
             try:
                 stop_worker(process, task.logger)

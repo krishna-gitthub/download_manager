@@ -22,6 +22,8 @@ class BaseDownloadTask(ABC):
         self.logger = logger
         self.settings = settings
         
+        self.bandwidth = None
+        self.queue_name = "Main Queue"
         self.speed_limiter = SpeedLimiter()
         self.completion_action = "none"
         self.completion_delay = 10

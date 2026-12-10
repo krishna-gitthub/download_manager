@@ -4,7 +4,14 @@ Integrates with the GUI via signals and supports pause/resume/stop.
 """
 
 import os
+from contextlib import contextmanager
+from yt_dlp.downloader.external import ExternalFD
 from pathlib import Path
+from bandwidth import paced_read
+from yt_dlp.downloader import get_suitable_downloader
+from yt_dlp.downloader.http import HttpFD
+from yt_dlp.downloader.hls import HlsFD
+from yt_dlp.downloader.dash import DashSegmentsFD
 import shutil
 from uuid import uuid4
 from file_metadata import publish_file
@@ -29,6 +36,8 @@ class MediaResponse(Response):
         super().__init__(response, response.url, response.headers, response.status,
                          response.reason, response.extensions)
         self.task = task
+        length = response.headers.get("Content-Length", "")
+        self.remaining = int(length) if length.isdecimal() and response.headers.get("Content-Encoding", "identity") == "identity" else None
 
     def read(self, amt=None):
         limiter = self.task.speed_limiter
@@ -37,17 +46,55 @@ class MediaResponse(Response):
             while chunk := self.read(64 * 1024):
                 chunks.append(chunk)
             return b"".join(chunks)
-        data = self.fp.read(limiter.block_size(amt))
+        if self.remaining == 0:
+            return b""
+        size = limiter.block_size(min(amt, self.remaining) if self.remaining is not None else amt)
+        data = paced_read(self.fp.read, size, self.task.bandwidth, self.task._stop_event.is_set)
+        if self.remaining is not None:
+            self.remaining -= len(data)
         if not limiter.consume(len(data), self.task._stop_event.is_set):
             raise yt_dlp.utils.DownloadCancelled("Download stopped by user.")
         return data
 
 
+@contextmanager
+def guard_external_transfers(budget):
+    # The pinned native HLS downloader may delegate to FFmpeg after parsing the
+    # manifest. Intercept that handoff inside this isolated worker as well.
+    original = ExternalFD.real_download
+    def guarded(downloader, filename, info):
+        try:
+            if not budget.request(("external",)):
+                raise ValueError("This stream requires an external downloader. Resume with global limits disabled.")
+            return original(downloader, filename, info)
+        finally:
+            budget.request(("native",))
+    if budget:
+        ExternalFD.real_download = guarded
+    try:
+        yield
+    finally:
+        if budget:
+            ExternalFD.real_download = original
+
+
 class TransferYoutubeDL(yt_dlp.YoutubeDL):
+    def dl(self, name, info, subtitle=False, test=False):
+        budget = getattr(getattr(self, "media_task", None), "bandwidth", None)
+        downloader = get_suitable_downloader(info, self.params, to_stdout=(name == "-"))
+        external = budget and not issubclass(downloader, (HttpFD, HlsFD, DashSegmentsFD, ExternalFD))
+        try:
+            if external and not budget.request(("external",)):
+                raise ValueError("This stream requires an external network downloader. Resume with global limits disabled.")
+            return super().dl(name, info, subtitle, test)
+        finally:
+            if external:
+                budget.request(("native",))
+
     def urlopen(self, request):
         response = super().urlopen(request)
         if (getattr(self, "media_task", None) is not None and isinstance(response, Response)
-                and response.url.startswith(("http://", "https://"))):
+                and response.url.startswith(("http://", "https://", "ftp://", "ftps://"))):
             return MediaResponse(response, self.media_task)
         return response
 
@@ -160,7 +207,7 @@ class VideoDownloadTask(BaseDownloadTask):
         }
 
         try:
-            with TransferYoutubeDL(ydl_opts) as ydl:
+            with guard_external_transfers(self.bandwidth), TransferYoutubeDL(ydl_opts) as ydl:
                 ydl.add_post_processor(SelectedStreamsPP(ydl, self), when="before_dl")
                 ydl.download([self.url])
 
